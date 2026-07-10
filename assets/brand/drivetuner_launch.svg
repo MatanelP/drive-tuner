@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160">
+  <path fill="none" stroke="#16C8F3" stroke-width="11" stroke-linecap="round" d="M31 66c14-33 54-47 87-28 9 5 17 12 22 21"/>
+  <path fill="#16C8F3" d="m136 41 7 28-27-8z"/>
+  <path fill="none" stroke="#FF8A00" stroke-width="11" stroke-linecap="round" d="M130 96c-14 33-54 47-87 28-9-5-17-12-22-21"/>
+  <path fill="#FF8A00" d="m24 119-7-28 27 8z"/>
+  <rect x="33" y="75" width="11" height="24" rx="5.5" fill="#16C8F3"/>
+  <rect x="49" y="66" width="11" height="43" rx="5.5" fill="#16C8F3"/>
+  <rect x="65" y="53" width="11" height="61" rx="5.5" fill="#16C8F3"/>
+  <rect x="81" y="45" width="11" height="69" rx="5.5" fill="#16C8F3"/>
+  <rect x="97" y="48" width="11" height="66" rx="5.5" fill="#FF8A00"/>
+  <rect x="113" y="60" width="11" height="50" rx="5.5" fill="#FF8A00"/>
+  <rect x="129" y="73" width="11" height="30" rx="5.5" fill="#FF8A00"/>
+  <path fill="#F8FAFC" d="M70 112h20a7 7 0 0 1 7 7v8a12 12 0 0 1-12 12H75a12 12 0 0 1-12-12v-8a7 7 0 0 1 7-7z"/>
+  <path fill="#F8FAFC" d="M68 99h24a6 6 0 0 1 6 6v12H62v-12a6 6 0 0 1 6-6z"/>
+  <rect x="72" y="106" width="6" height="6" fill="#111821"/>
+  <rect x="84" y="106" width="6" height="6" fill="#111821"/>
+</svg>

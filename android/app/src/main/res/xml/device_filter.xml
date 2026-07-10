@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB mass storage class (8), any subclass/protocol. -->
+    <usb-device class="8" subclass="-1" protocol="-1" />
+</resources>

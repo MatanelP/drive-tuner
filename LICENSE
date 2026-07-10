@@ -1,0 +1,13 @@
+DriveTuner Proprietary License
+
+Copyright (c) 2026 Matanel Pataky.
+
+All rights reserved.
+
+The DriveTuner application source code, assets, branding, documentation, and build configuration in this repository are proprietary unless a file or directory explicitly states otherwise.
+
+You may not copy, modify, publish, distribute, sublicense, sell, or use this repository or any substantial portion of it without prior written permission from the copyright holder.
+
+This license does not override the licenses of third-party software bundled with, referenced by, or used to build DriveTuner. Third-party components remain governed by their own licenses. See THIRD_PARTY_NOTICES.md for additional notices.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.

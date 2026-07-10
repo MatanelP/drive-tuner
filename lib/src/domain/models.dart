@@ -1,0 +1,248 @@
+/// Domain models with JSON codecs.
+library;
+
+enum TrackStatus { fresh, edited, onDrive, fileMissing }
+
+class Track {
+  const Track({
+    required this.id,
+    required this.filePath,
+    required this.title,
+    this.artist = '',
+    this.album = '',
+    this.artworkUrl = '',
+    this.trackNumber = 0,
+    this.durationMs = 0,
+    this.sizeBytes = 0,
+    this.originUrl,
+    this.status = TrackStatus.fresh,
+    this.addedAt,
+  });
+
+  final String id;
+  final String filePath;
+  final String title;
+  final String artist;
+  final String album;
+  final String artworkUrl;
+  final int trackNumber;
+  final int durationMs;
+  final int sizeBytes;
+  final String? originUrl;
+  final TrackStatus status;
+  final DateTime? addedAt;
+
+  bool get isMp3 => filePath.toLowerCase().endsWith('.mp3');
+
+  Track copyWith({
+    String? filePath,
+    String? title,
+    String? artist,
+    String? album,
+    String? artworkUrl,
+    int? trackNumber,
+    int? durationMs,
+    int? sizeBytes,
+    TrackStatus? status,
+  }) => Track(
+    id: id,
+    filePath: filePath ?? this.filePath,
+    title: title ?? this.title,
+    artist: artist ?? this.artist,
+    album: album ?? this.album,
+    artworkUrl: artworkUrl ?? this.artworkUrl,
+    trackNumber: trackNumber ?? this.trackNumber,
+    durationMs: durationMs ?? this.durationMs,
+    sizeBytes: sizeBytes ?? this.sizeBytes,
+    originUrl: originUrl,
+    status: status ?? this.status,
+    addedAt: addedAt,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'filePath': filePath,
+    'title': title,
+    'artist': artist,
+    'album': album,
+    'artworkUrl': artworkUrl,
+    'trackNumber': trackNumber,
+    'durationMs': durationMs,
+    'sizeBytes': sizeBytes,
+    'originUrl': originUrl,
+    'status': status.name,
+    'addedAt': addedAt?.toIso8601String(),
+  };
+
+  static Track fromJson(Map<String, dynamic> json) => Track(
+    id: json['id'] as String,
+    filePath: json['filePath'] as String,
+    title: (json['title'] as String?) ?? '',
+    artist: (json['artist'] as String?) ?? '',
+    album: (json['album'] as String?) ?? '',
+    artworkUrl: (json['artworkUrl'] as String?) ?? '',
+    trackNumber: (json['trackNumber'] as num?)?.toInt() ?? 0,
+    durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
+    sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+    originUrl: json['originUrl'] as String?,
+    status: TrackStatus.values.asNameMap()[json['status']] ?? TrackStatus.fresh,
+    addedAt: DateTime.tryParse((json['addedAt'] as String?) ?? ''),
+  );
+}
+
+class PodcastShow {
+  const PodcastShow({
+    required this.feedUrl,
+    required this.name,
+    this.author = '',
+    this.artworkUrl = '',
+    this.lastSeenEpisodeDate,
+    this.downloadedEpisodeUrls = const {},
+  });
+
+  final String feedUrl;
+  final String name;
+  final String author;
+  final String artworkUrl;
+  final DateTime? lastSeenEpisodeDate;
+  final Set<String> downloadedEpisodeUrls;
+
+  PodcastShow copyWith({
+    String? name,
+    String? author,
+    String? artworkUrl,
+    DateTime? lastSeenEpisodeDate,
+    Set<String>? downloadedEpisodeUrls,
+  }) => PodcastShow(
+    feedUrl: feedUrl,
+    name: name ?? this.name,
+    author: author ?? this.author,
+    artworkUrl: artworkUrl ?? this.artworkUrl,
+    lastSeenEpisodeDate: lastSeenEpisodeDate ?? this.lastSeenEpisodeDate,
+    downloadedEpisodeUrls: downloadedEpisodeUrls ?? this.downloadedEpisodeUrls,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'feedUrl': feedUrl,
+    'name': name,
+    'author': author,
+    'artworkUrl': artworkUrl,
+    'lastSeenEpisodeDate': lastSeenEpisodeDate?.toIso8601String(),
+    'downloadedEpisodeUrls': downloadedEpisodeUrls.toList(),
+  };
+
+  static PodcastShow fromJson(Map<String, dynamic> json) => PodcastShow(
+    feedUrl: json['feedUrl'] as String,
+    name: (json['name'] as String?) ?? '',
+    author: (json['author'] as String?) ?? '',
+    artworkUrl: (json['artworkUrl'] as String?) ?? '',
+    lastSeenEpisodeDate: DateTime.tryParse(
+      (json['lastSeenEpisodeDate'] as String?) ?? '',
+    ),
+    downloadedEpisodeUrls:
+        ((json['downloadedEpisodeUrls'] as List?) ?? const [])
+            .cast<String>()
+            .toSet(),
+  );
+}
+
+class UsbDriveInfo {
+  const UsbDriveInfo({
+    required this.rootUri,
+    required this.name,
+    required this.totalBytes,
+    required this.freeBytes,
+  });
+
+  final String rootUri;
+  final String name;
+  final int totalBytes;
+  final int freeBytes;
+
+  int get usedBytes => totalBytes - freeBytes;
+  double get usedFraction =>
+      totalBytes <= 0 ? 0 : (usedBytes / totalBytes).clamp(0.0, 1.0);
+}
+
+class DriveEntry {
+  const DriveEntry({
+    required this.uri,
+    required this.name,
+    required this.isDirectory,
+    this.sizeBytes = 0,
+    this.lastModified,
+  });
+
+  final String uri;
+  final String name;
+  final bool isDirectory;
+  final int sizeBytes;
+  final DateTime? lastModified;
+}
+
+enum AppTaskKind { download, sync, import }
+
+enum AppTaskState { running, done, failed, cancelled }
+
+/// A unit of visible background work (drives the Activity center UI).
+class AppTask {
+  AppTask({
+    required this.id,
+    required this.kind,
+    required this.label,
+    this.detail = '',
+    this.progress = -1,
+    this.state = AppTaskState.running,
+    this.error,
+    void Function()? onCancel,
+  }) : cancel = onCancel;
+
+  final String id;
+  final AppTaskKind kind;
+  final String label;
+  String detail;
+
+  /// 0..1, or -1 for indeterminate.
+  double progress;
+  AppTaskState state;
+  String? error;
+  final void Function()? cancel;
+}
+
+enum ThemeModeSetting { system, light, dark }
+
+class AppSettings {
+  const AppSettings({
+    this.themeMode = ThemeModeSetting.system,
+    this.convertToMp3 = true,
+    this.bitrateKbps = 320,
+  });
+
+  final ThemeModeSetting themeMode;
+  final bool convertToMp3;
+  final int bitrateKbps;
+
+  AppSettings copyWith({
+    ThemeModeSetting? themeMode,
+    bool? convertToMp3,
+    int? bitrateKbps,
+  }) => AppSettings(
+    themeMode: themeMode ?? this.themeMode,
+    convertToMp3: convertToMp3 ?? this.convertToMp3,
+    bitrateKbps: bitrateKbps ?? this.bitrateKbps,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'themeMode': themeMode.name,
+    'convertToMp3': convertToMp3,
+    'bitrateKbps': bitrateKbps,
+  };
+
+  static AppSettings fromJson(Map<String, dynamic> json) => AppSettings(
+    themeMode:
+        ThemeModeSetting.values.asNameMap()[json['themeMode']] ??
+        ThemeModeSetting.system,
+    convertToMp3: (json['convertToMp3'] as bool?) ?? true,
+    bitrateKbps: (json['bitrateKbps'] as num?)?.toInt() ?? 320,
+  );
+}

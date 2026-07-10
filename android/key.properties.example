@@ -1,0 +1,6 @@
+# Copy this file to android/key.properties and fill it with the Play upload key.
+# Never commit android/key.properties or the keystore file.
+storeFile=upload-keystore.jks
+storePassword=change-me
+keyAlias=upload
+keyPassword=change-me

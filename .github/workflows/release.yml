@@ -1,0 +1,115 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    name: Build and publish signed release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches app version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          app_version="$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml)"
+          test -n "$app_version"
+          if [[ "$tag_version" != "$app_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match pubspec version $app_version" >&2
+            exit 1
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.35.1"
+          channel: stable
+          cache: true
+
+      - name: Install Flutter packages
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test
+
+      - name: Validate release signing secrets
+        env:
+          KEYSTORE: ${{ secrets.DRIVETUNER_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DRIVETUNER_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          test -n "$KEYSTORE"
+          test -n "$STORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+
+      - name: Restore release keystore
+        env:
+          KEYSTORE: ${{ secrets.DRIVETUNER_RELEASE_KEYSTORE_BASE64 }}
+        shell: bash
+        run: printf '%s' "$KEYSTORE" | base64 --decode > android/release-keystore.jks
+
+      - name: Build signed release APK
+        env:
+          DRIVETUNER_STORE_FILE: release-keystore.jks
+          DRIVETUNER_STORE_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_STORE_PASSWORD }}
+          DRIVETUNER_KEY_ALIAS: ${{ secrets.DRIVETUNER_RELEASE_KEY_ALIAS }}
+          DRIVETUNER_KEY_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_KEY_PASSWORD }}
+        run: flutter build apk --release
+
+      - name: Verify and package APK
+        shell: bash
+        run: |
+          apk="build/app/outputs/flutter-apk/app-release.apk"
+          filename="DriveTuner-${GITHUB_REF_NAME}-arm64.apk"
+          output="release/${filename}"
+          test -s "$apk"
+          mkdir -p release
+          cp "$apk" "$output"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$apksigner"
+          "$apksigner" verify --verbose --print-certs "$output"
+          cd release
+          sha256sum "$filename" > "${filename}.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          apk="release/DriveTuner-${GITHUB_REF_NAME}-arm64.apk"
+          checksum="${apk}.sha256"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$apk" "$checksum" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "$apk" "$checksum" \
+              --verify-tag \
+              --generate-notes \
+              --title "DriveTuner ${GITHUB_REF_NAME#v}" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
