@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:drive_tuner/src/controllers/controllers.dart';
 import 'package:drive_tuner/src/data/store.dart';
 import 'package:drive_tuner/src/domain/models.dart';
+import 'package:drive_tuner/src/editor/draft_store.dart';
 import 'package:drive_tuner/src/net/downloader.dart';
 import 'package:drive_tuner/src/net/podcast_resolver.dart';
 import 'package:drive_tuner/src/platform/gateways.dart';
@@ -20,6 +21,10 @@ class FakeSaf implements SafGateway {
   int freeBytesOverride = -1;
   int restoreNullCount = 0;
   int releaseDriveCalls = 0;
+  PickedDocument? pickedImage;
+  int pickImageFileCalls = 0;
+  final List<PickedDocument> pickedAudio = [];
+  final Map<String, List<int>> documentBytes = {};
 
   @override
   Future<UsbDriveInfo?> pickDriveRoot() async => drive;
@@ -105,15 +110,34 @@ class FakeSaf implements SafGateway {
   }
 
   @override
-  Future<List<PickedDocument>> pickAudioFiles() async => const [];
+  Future<List<PickedDocument>> pickAudioFiles() async => List.of(pickedAudio);
 
   @override
-  Future<void> copyDocumentToFile(String srcUri, String destPath) async {}
+  Future<PickedDocument?> pickImageFile() async {
+    pickImageFileCalls++;
+    return pickedImage;
+  }
+
+  @override
+  Future<void> copyDocumentToFile(String srcUri, String destPath) async {
+    final bytes = documentBytes[srcUri];
+    if (bytes == null) return;
+    final destination = File(destPath);
+    await destination.parent.create(recursive: true);
+    await destination.writeAsBytes(bytes);
+  }
 }
 
 class FakeMedia implements MediaGateway {
   /// When set, [envelope] delegates here (lets tests hang or fail analysis).
   Future<List<double>> Function()? envelopeOverride;
+  final List<List<Map<String, Object?>>> renderedProjects = [];
+  int? lastRenderBitrateKbps;
+  String? lastRenderOutputFormat;
+  String? lastRenderDestination;
+  Completer<void>? renderBlocker;
+  int renderCallCount = 0;
+  int? renderFailureAtCall;
 
   @override
   Future<AudioMetadata> metadata(String path) async =>
@@ -142,22 +166,180 @@ class FakeMedia implements MediaGateway {
     onProgress?.call(0.5);
     await File(destPath).writeAsBytes(List.filled(1000, 1));
   }
+
+  @override
+  Future<void> renderAudioProject(
+    List<Map<String, Object?>> clips,
+    String destPath, {
+    required int bitrateKbps,
+    String outputFormat = 'mp3',
+    int? outputSampleRate,
+    int? outputChannels,
+    void Function(double fraction, String? stage)? onProgress,
+    Future<void>? cancelSignal,
+  }) async {
+    renderCallCount++;
+    if (renderFailureAtCall == renderCallCount) {
+      throw Exception('Synthetic render failure');
+    }
+    renderedProjects.add([
+      for (final clip in clips) Map<String, Object?>.of(clip),
+    ]);
+    lastRenderBitrateKbps = bitrateKbps;
+    lastRenderOutputFormat = outputFormat;
+    lastRenderDestination = destPath;
+    onProgress?.call(0.5, 'rendering');
+    if (renderBlocker case final blocker?) {
+      final cancellation = cancelSignal?.then<void>(
+        (_) => throw Exception('Cancelled'),
+      );
+      await Future.any<void>([
+        blocker.future,
+        if (cancellation != null) cancellation,
+      ]);
+    }
+    await File(destPath).writeAsBytes(List.filled(1000, 1));
+    onProgress?.call(1, 'finalizing');
+  }
 }
 
 class FakePlayer implements PlayerGateway {
   final controller = StreamController<PlayerState>.broadcast();
+  final List<({String path, int startMs, int? endMs, bool loop})> playCalls =
+      [];
+  final List<bool> setLoopCalls = [];
+  final List<
+    ({
+      String sourcePath,
+      String playbackId,
+      List<PlayerClipRange> clips,
+      int startMs,
+      int? endMs,
+      bool loop,
+    })
+  >
+  clipSequencePlayCalls = [];
+  final List<int> seekCalls = [];
+  int pauseCalls = 0;
+  int resumeCalls = 0;
+  int stopCalls = 0;
+  bool emitSeekState = true;
+  Object? playError;
+  Object? clipSequencePlayError;
+  PlayerState state = const PlayerState();
+
+  void emit(PlayerState next) {
+    state = next;
+    controller.add(next);
+  }
+
   @override
   Stream<PlayerState> get states => controller.stream;
+
   @override
-  Future<void> play(String path) async {}
+  Future<void> play(
+    String path, {
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) async {
+    if (playError case final error?) throw error;
+    playCalls.add((path: path, startMs: startMs, endMs: endMs, loop: loop));
+    emit(
+      PlayerState(
+        isPlaying: true,
+        positionMs: startMs,
+        durationMs: state.durationMs,
+        trackPath: path,
+      ),
+    );
+  }
+
   @override
-  Future<void> pause() async {}
+  Future<void> playClipSequence({
+    required String sourcePath,
+    required String playbackId,
+    required List<PlayerClipRange> clips,
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) async {
+    if (clipSequencePlayError case final error?) throw error;
+    clipSequencePlayCalls.add((
+      sourcePath: sourcePath,
+      playbackId: playbackId,
+      clips: List<PlayerClipRange>.unmodifiable(clips),
+      startMs: startMs,
+      endMs: endMs,
+      loop: loop,
+    ));
+    emit(
+      PlayerState(
+        isPlaying: true,
+        positionMs: startMs,
+        durationMs:
+            endMs ??
+            clips.fold<int>(
+              0,
+              (sum, clip) => sum + clip.sourceEndMs - clip.sourceStartMs,
+            ),
+        trackPath: playbackId,
+      ),
+    );
+  }
+
   @override
-  Future<void> resume() async {}
+  Future<void> setLoop(bool loop) async {
+    setLoopCalls.add(loop);
+  }
+
   @override
-  Future<void> seek(int positionMs) async {}
+  Future<void> pause() async {
+    pauseCalls++;
+    emit(
+      PlayerState(
+        positionMs: state.positionMs,
+        durationMs: state.durationMs,
+        trackPath: state.trackPath,
+        seekRequestId: state.seekRequestId,
+      ),
+    );
+  }
+
   @override
-  Future<void> stop() async {}
+  Future<void> resume() async {
+    resumeCalls++;
+    emit(
+      PlayerState(
+        isPlaying: true,
+        positionMs: state.positionMs,
+        durationMs: state.durationMs,
+        trackPath: state.trackPath,
+        seekRequestId: state.seekRequestId,
+      ),
+    );
+  }
+
+  @override
+  Future<void> seek(int positionMs, {int requestId = 0}) async {
+    seekCalls.add(positionMs);
+    if (!emitSeekState) return;
+    emit(
+      PlayerState(
+        isPlaying: state.isPlaying,
+        positionMs: positionMs,
+        durationMs: state.durationMs,
+        trackPath: state.trackPath,
+        seekRequestId: requestId,
+      ),
+    );
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+    emit(const PlayerState());
+  }
 }
 
 class FakeUsb implements UsbGateway {
@@ -196,7 +378,9 @@ class FakeSystem implements SystemGateway {
 }
 
 /// A fully faked service graph rooted in a temp directory.
-Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices() async {
+Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices({
+  void Function(FakePlayer player)? onPlayerCreated,
+}) async {
   final dir = await Directory.systemTemp.createTemp('dt_widget');
   final store = JsonStore(Directory('${dir.path}/state'));
   final audioDir = '${dir.path}/audio';
@@ -211,6 +395,7 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices() async {
 
   final activity = ActivityController(system);
   final settings = SettingsController(store);
+  final editorDrafts = EditorDraftStore(store);
   final library = LibraryController(
     store: store,
     saf: saf,
@@ -221,7 +406,9 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices() async {
     audioDir: audioDir,
     youtube: podcastResolver.youtube,
   );
-  final player = PlayerController(FakePlayer());
+  final playerGateway = FakePlayer();
+  onPlayerCreated?.call(playerGateway);
+  final player = PlayerController(playerGateway);
   final podcasts = PodcastsController(
     store: store,
     resolver: podcastResolver,
@@ -238,6 +425,7 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices() async {
     cacheDir: dir.path,
   );
   await settings.load();
+  await editorDrafts.load();
   await library.load();
   await podcasts.load();
   await drive.init();
@@ -252,6 +440,7 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices() async {
       transfer: transfer,
       media: media,
       share: share,
+      editorDrafts: editorDrafts,
     ),
     dir,
     saf,

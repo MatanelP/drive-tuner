@@ -55,6 +55,10 @@ jobs:
       - name: Test
         run: flutter test
 
+      - name: Test Android host
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
       - name: Validate release signing secrets
         env:
           KEYSTORE: ${{ secrets.DRIVETUNER_RELEASE_KEYSTORE_BASE64 }}
@@ -80,7 +84,7 @@ jobs:
           DRIVETUNER_STORE_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_STORE_PASSWORD }}
           DRIVETUNER_KEY_ALIAS: ${{ secrets.DRIVETUNER_RELEASE_KEY_ALIAS }}
           DRIVETUNER_KEY_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_KEY_PASSWORD }}
-        run: flutter build apk --release
+        run: flutter build apk --release --target-platform android-arm64
 
       - name: Verify and package APK
         shell: bash
@@ -94,6 +98,12 @@ jobs:
           apksigner="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
           test -x "$apksigner"
           "$apksigner" verify --verbose --print-certs "$output"
+          expected_cert_sha256="348d31f5c48ab49ad7086fa324771ba1547ea6185862546699dc350cb565163c"
+          actual_cert_sha256="$("$apksigner" verify --print-certs "$output" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1)"
+          if [[ "$actual_cert_sha256" != "$expected_cert_sha256" ]]; then
+            echo "Release signer does not match the v1.0.0 update certificate" >&2
+            exit 1
+          fi
           cd release
           sha256sum "$filename" > "${filename}.sha256"
 

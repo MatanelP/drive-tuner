@@ -10,8 +10,14 @@ class Track {
     required this.title,
     this.artist = '',
     this.album = '',
+    this.albumArtist = '',
     this.artworkUrl = '',
+    this.artworkPath = '',
     this.trackNumber = 0,
+    this.discNumber = 0,
+    this.genre = '',
+    this.year = 0,
+    this.comment = '',
     this.durationMs = 0,
     this.sizeBytes = 0,
     this.originUrl,
@@ -24,8 +30,14 @@ class Track {
   final String title;
   final String artist;
   final String album;
+  final String albumArtist;
   final String artworkUrl;
+  final String artworkPath;
   final int trackNumber;
+  final int discNumber;
+  final String genre;
+  final int year;
+  final String comment;
   final int durationMs;
   final int sizeBytes;
   final String? originUrl;
@@ -39,8 +51,14 @@ class Track {
     String? title,
     String? artist,
     String? album,
+    String? albumArtist,
     String? artworkUrl,
+    String? artworkPath,
     int? trackNumber,
+    int? discNumber,
+    String? genre,
+    int? year,
+    String? comment,
     int? durationMs,
     int? sizeBytes,
     TrackStatus? status,
@@ -50,8 +68,14 @@ class Track {
     title: title ?? this.title,
     artist: artist ?? this.artist,
     album: album ?? this.album,
+    albumArtist: albumArtist ?? this.albumArtist,
     artworkUrl: artworkUrl ?? this.artworkUrl,
+    artworkPath: artworkPath ?? this.artworkPath,
     trackNumber: trackNumber ?? this.trackNumber,
+    discNumber: discNumber ?? this.discNumber,
+    genre: genre ?? this.genre,
+    year: year ?? this.year,
+    comment: comment ?? this.comment,
     durationMs: durationMs ?? this.durationMs,
     sizeBytes: sizeBytes ?? this.sizeBytes,
     originUrl: originUrl,
@@ -65,8 +89,14 @@ class Track {
     'title': title,
     'artist': artist,
     'album': album,
+    'albumArtist': albumArtist,
     'artworkUrl': artworkUrl,
+    'artworkPath': artworkPath,
     'trackNumber': trackNumber,
+    'discNumber': discNumber,
+    'genre': genre,
+    'year': year,
+    'comment': comment,
     'durationMs': durationMs,
     'sizeBytes': sizeBytes,
     'originUrl': originUrl,
@@ -80,8 +110,14 @@ class Track {
     title: (json['title'] as String?) ?? '',
     artist: (json['artist'] as String?) ?? '',
     album: (json['album'] as String?) ?? '',
+    albumArtist: (json['albumArtist'] as String?) ?? '',
     artworkUrl: (json['artworkUrl'] as String?) ?? '',
+    artworkPath: (json['artworkPath'] as String?) ?? '',
     trackNumber: (json['trackNumber'] as num?)?.toInt() ?? 0,
+    discNumber: (json['discNumber'] as num?)?.toInt() ?? 0,
+    genre: (json['genre'] as String?) ?? '',
+    year: (json['year'] as num?)?.toInt() ?? 0,
+    comment: (json['comment'] as String?) ?? '',
     durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
     sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
     originUrl: json['originUrl'] as String?,
@@ -180,7 +216,7 @@ class DriveEntry {
   final DateTime? lastModified;
 }
 
-enum AppTaskKind { download, sync, import }
+enum AppTaskKind { download, sync, import, edit }
 
 enum AppTaskState { running, done, failed, cancelled }
 
@@ -216,26 +252,32 @@ class AppSettings {
     this.themeMode = ThemeModeSetting.system,
     this.convertToMp3 = true,
     this.bitrateKbps = 320,
+    this.showAdvancedEditorTools = false,
   });
 
   final ThemeModeSetting themeMode;
   final bool convertToMp3;
   final int bitrateKbps;
+  final bool showAdvancedEditorTools;
 
   AppSettings copyWith({
     ThemeModeSetting? themeMode,
     bool? convertToMp3,
     int? bitrateKbps,
+    bool? showAdvancedEditorTools,
   }) => AppSettings(
     themeMode: themeMode ?? this.themeMode,
     convertToMp3: convertToMp3 ?? this.convertToMp3,
     bitrateKbps: bitrateKbps ?? this.bitrateKbps,
+    showAdvancedEditorTools:
+        showAdvancedEditorTools ?? this.showAdvancedEditorTools,
   );
 
   Map<String, dynamic> toJson() => {
     'themeMode': themeMode.name,
     'convertToMp3': convertToMp3,
     'bitrateKbps': bitrateKbps,
+    'showAdvancedEditorTools': showAdvancedEditorTools,
   };
 
   static AppSettings fromJson(Map<String, dynamic> json) => AppSettings(
@@ -244,5 +286,7 @@ class AppSettings {
         ThemeModeSetting.system,
     convertToMp3: (json['convertToMp3'] as bool?) ?? true,
     bitrateKbps: (json['bitrateKbps'] as num?)?.toInt() ?? 320,
+    showAdvancedEditorTools:
+        (json['showAdvancedEditorTools'] as bool?) ?? false,
   );
 }

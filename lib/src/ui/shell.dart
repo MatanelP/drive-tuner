@@ -289,6 +289,7 @@ class _ActivityRow extends StatelessWidget {
       AppTaskKind.download => Icons.download_outlined,
       AppTaskKind.sync => Icons.usb,
       AppTaskKind.import => Icons.file_open_outlined,
+      AppTaskKind.edit => Icons.graphic_eq,
     };
     final (statusText, statusColor) = switch (task.state) {
       AppTaskState.running => ('', theme.inkMuted),

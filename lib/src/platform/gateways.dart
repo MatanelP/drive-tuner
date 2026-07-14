@@ -31,12 +31,32 @@ class PlayerState {
     this.positionMs = 0,
     this.durationMs = 0,
     this.trackPath,
+    this.seekRequestId = 0,
   });
 
   final bool isPlaying;
   final int positionMs;
   final int durationMs;
   final String? trackPath;
+  final int seekRequestId;
+}
+
+/// One source interval in a neutral editor project. Sequence playback derives
+/// the virtual project timeline from these durations in list order.
+class PlayerClipRange {
+  const PlayerClipRange({
+    required this.sourceStartMs,
+    required this.sourceEndMs,
+  }) : assert(sourceStartMs >= 0),
+       assert(sourceEndMs > sourceStartMs);
+
+  final int sourceStartMs;
+  final int sourceEndMs;
+
+  Map<String, int> toMap() => {
+    'sourceStartMs': sourceStartMs,
+    'sourceEndMs': sourceEndMs,
+  };
 }
 
 class AudioMetadata {
@@ -64,6 +84,15 @@ class PickedDocument {
   final String uri;
   final String name;
   final int sizeBytes;
+
+  factory PickedDocument.fromMap(dynamic raw, {required String fallbackName}) {
+    final map = (raw as Map).cast<String, dynamic>();
+    return PickedDocument(
+      uri: map['uri'] as String,
+      name: (map['name'] as String?) ?? fallbackName,
+      sizeBytes: (map['size'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 class DriveCopyResult {
@@ -115,6 +144,13 @@ abstract class SafGateway {
   /// Opens the system audio picker (multi-select).
   Future<List<PickedDocument>> pickAudioFiles();
 
+  /// Opens the system image picker; returns null if the user cancelled.
+  ///
+  /// The returned content URI should be copied while the app is running. The
+  /// gateway deliberately returns metadata rather than loading image bytes
+  /// across the platform channel.
+  Future<PickedDocument?> pickImageFile();
+
   Future<void> copyDocumentToFile(String srcUri, String destPath);
 }
 
@@ -153,14 +189,44 @@ abstract class MediaGateway {
     void Function(double fraction)? onProgress,
     Future<void>? cancelSignal,
   });
+
+  /// Renders an ordered non-destructive editor recipe to a new MP3 or WAV.
+  ///
+  /// Each clip map contains a source path/range plus optional PCM effects.
+  /// Silence clips omit `path` and provide `silenceMs`. PCM never crosses the
+  /// platform channel; only this compact edit-decision list does.
+  Future<void> renderAudioProject(
+    List<Map<String, Object?>> clips,
+    String destPath, {
+    required int bitrateKbps,
+    String outputFormat = 'mp3',
+    int? outputSampleRate,
+    int? outputChannels,
+    void Function(double fraction, String? stage)? onProgress,
+    Future<void>? cancelSignal,
+  });
 }
 
 abstract class PlayerGateway {
   Stream<PlayerState> get states;
-  Future<void> play(String path);
+  Future<void> play(
+    String path, {
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  });
+  Future<void> playClipSequence({
+    required String sourcePath,
+    required String playbackId,
+    required List<PlayerClipRange> clips,
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  });
+  Future<void> setLoop(bool loop);
   Future<void> pause();
   Future<void> resume();
-  Future<void> seek(int positionMs);
+  Future<void> seek(int positionMs, {int requestId = 0});
   Future<void> stop();
 }
 
@@ -216,6 +282,7 @@ class ChannelGateways
     String method,
     Map<String, dynamic> args, {
     void Function(double fraction)? onProgress,
+    void Function(double fraction, String? stage)? onStageProgress,
     Future<void>? cancelSignal,
   }) async {
     final opId = _newOpId();
@@ -229,6 +296,7 @@ class ChannelGateways
         if (!completer.isCompleted) completer.complete();
       } else {
         onProgress?.call(p.fraction);
+        onStageProgress?.call(p.fraction, p.stage);
       }
     });
     cancelSignal?.then((_) => _method.invokeMethod('cancelOp', {'opId': opId}));
@@ -332,12 +400,16 @@ class ChannelGateways
     final raw = await _method.invokeMethod('pickAudioFiles');
     return [
       for (final e in (raw as List? ?? const []).cast<Map>())
-        PickedDocument(
-          uri: e['uri'] as String,
-          name: (e['name'] as String?) ?? 'audio',
-          sizeBytes: (e['size'] as num?)?.toInt() ?? 0,
-        ),
+        PickedDocument.fromMap(e, fallbackName: 'audio'),
     ];
+  }
+
+  @override
+  Future<PickedDocument?> pickImageFile() async {
+    final raw = await _method.invokeMethod('pickImageFile');
+    return raw == null
+        ? null
+        : PickedDocument.fromMap(raw, fallbackName: 'artwork');
   }
 
   @override
@@ -431,6 +503,30 @@ class ChannelGateways
     cancelSignal: cancelSignal,
   );
 
+  @override
+  Future<void> renderAudioProject(
+    List<Map<String, Object?>> clips,
+    String destPath, {
+    required int bitrateKbps,
+    String outputFormat = 'mp3',
+    int? outputSampleRate,
+    int? outputChannels,
+    void Function(double fraction, String? stage)? onProgress,
+    Future<void>? cancelSignal,
+  }) => _runOp(
+    'renderAudioProject',
+    {
+      'clips': clips,
+      'destPath': destPath,
+      'bitrateKbps': bitrateKbps,
+      'outputFormat': outputFormat,
+      if (outputSampleRate != null) 'outputSampleRate': outputSampleRate,
+      if (outputChannels != null) 'outputChannels': outputChannels,
+    },
+    onStageProgress: onProgress,
+    cancelSignal: cancelSignal,
+  );
+
   // PlayerGateway --------------------------------------------------------------
 
   @override
@@ -443,19 +539,51 @@ class ChannelGateways
           positionMs: (m['positionMs'] as num?)?.toInt() ?? 0,
           durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
           trackPath: m['path'] as String?,
+          seekRequestId: (m['seekRequestId'] as num?)?.toInt() ?? 0,
         ),
       );
 
   @override
-  Future<void> play(String path) =>
-      _method.invokeMethod('playerPlay', {'path': path});
+  Future<void> play(
+    String path, {
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) => _method.invokeMethod('playerPlay', {
+    'path': path,
+    'startMs': startMs,
+    if (endMs != null) 'endMs': endMs,
+    'loop': loop,
+  });
+  @override
+  Future<void> playClipSequence({
+    required String sourcePath,
+    required String playbackId,
+    required List<PlayerClipRange> clips,
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) => _method.invokeMethod('playerPlayClipSequence', {
+    'path': sourcePath,
+    'playbackId': playbackId,
+    'clips': clips.map((clip) => clip.toMap()).toList(growable: false),
+    'startMs': startMs,
+    if (endMs != null) 'endMs': endMs,
+    'loop': loop,
+  });
+  @override
+  Future<void> setLoop(bool loop) =>
+      _method.invokeMethod('playerSetLoop', {'loop': loop});
   @override
   Future<void> pause() => _method.invokeMethod('playerPause');
   @override
   Future<void> resume() => _method.invokeMethod('playerResume');
   @override
-  Future<void> seek(int positionMs) =>
-      _method.invokeMethod('playerSeek', {'positionMs': positionMs});
+  Future<void> seek(int positionMs, {int requestId = 0}) =>
+      _method.invokeMethod('playerSeek', {
+        'positionMs': positionMs,
+        'requestId': requestId,
+      });
   @override
   Future<void> stop() => _method.invokeMethod('playerStop');
 

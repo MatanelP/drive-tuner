@@ -56,3 +56,4 @@ CMakeFiles/
 .pub/
 /build/
 *.g.dart.bak
+/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java

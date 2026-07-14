@@ -1,4 +1,4 @@
-/// Pure-Dart MP3 bitstream tools: frame parsing, duration, lossless trim.
+/// Pure-Dart MP3 bitstream tools: frame parsing, duration, lossless editing.
 ///
 /// Supports MPEG-1/2/2.5 Layer III, skips ID3v2 headers, drops VBR
 /// (Xing/Info/VBRI) headers when trimming since their seek tables become
@@ -47,15 +47,28 @@ int id3v2Size(Uint8List bytes) {
 /// Parses the frame at [offset], or returns null if not a valid header.
 Mp3Frame? parseFrameAt(Uint8List bytes, int offset) {
   if (offset + 4 > bytes.length) return null;
-  final b1 = bytes[offset];
-  final b2 = bytes[offset + 1];
+  return _parseFrameHeader(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    offset,
+    bytes.length,
+  );
+}
+
+Mp3Frame? _parseFrameHeader(
+  int b1,
+  int b2,
+  int b3,
+  int offset,
+  int? availableEnd,
+) {
   if (b1 != 0xFF || (b2 & 0xE0) != 0xE0) return null;
 
   final versionBits = (b2 >> 3) & 0x03; // 3=MPEG1, 2=MPEG2, 0=MPEG2.5
   final layerBits = (b2 >> 1) & 0x03; // 1=Layer III
   if (versionBits == 1 || layerBits != 1) return null;
 
-  final b3 = bytes[offset + 2];
   final bitrateIdx = (b3 >> 4) & 0x0F;
   final sampleRateIdx = (b3 >> 2) & 0x03;
   final padding = (b3 >> 1) & 0x01;
@@ -71,7 +84,9 @@ Mp3Frame? parseFrameAt(Uint8List bytes, int offset) {
   final samplesPerFrame = isV1 ? 1152 : 576;
   final coeff = samplesPerFrame ~/ 8;
   final size = (coeff * bitrate * 1000) ~/ sampleRate + padding;
-  if (size <= 4 || offset + size > bytes.length) return null;
+  if (size <= 4 || (availableEnd != null && offset + size > availableEnd)) {
+    return null;
+  }
 
   return Mp3Frame(
     offset: offset,
@@ -99,6 +114,24 @@ class Mp3Info {
   final int frameCount;
 }
 
+/// A half-open source-time range used by [composeMp3File].
+typedef Mp3SourceRange = ({int startMs, int endMs});
+
+/// Details of a successfully composed MP3 bitstream.
+class Mp3ComposeResult {
+  const Mp3ComposeResult({
+    required this.durationMs,
+    required this.frameCount,
+    required this.sizeBytes,
+  });
+
+  /// Actual duration of the copied whole frames, rounded to milliseconds.
+  final int durationMs;
+
+  final int frameCount;
+  final int sizeBytes;
+}
+
 /// Walks all frames and returns total duration.
 Mp3Info? inspectMp3(Uint8List bytes) {
   var offset = id3v2Size(bytes);
@@ -118,6 +151,333 @@ Mp3Info? inspectMp3(Uint8List bytes) {
   }
   if (frames == 0) return null;
   return Mp3Info(durationMs: duration.round(), frameCount: frames);
+}
+
+/// Streams MP3 frame inspection from disk with a small rolling buffer.
+Future<Mp3Info?> inspectMp3File(String path) async {
+  final file = File(path);
+  if (!await file.exists()) return null;
+  final reader = await file.open(mode: FileMode.read);
+  try {
+    final length = await reader.length();
+    final prefix = await reader.read(length < 10 ? length : 10);
+    var offset = id3v2Size(prefix);
+    if (offset > length) offset = 0;
+    var bufferStart = -1;
+    var buffer = Uint8List(0);
+
+    Future<Uint8List> at(int position, int minimumBytes) async {
+      final relative = position - bufferStart;
+      if (relative >= 0 && relative + minimumBytes <= buffer.length) {
+        return Uint8List.sublistView(buffer, relative, relative + minimumBytes);
+      }
+      await reader.setPosition(position);
+      final remaining = length - position;
+      const blockSize = 64 * 1024;
+      final wanted = remaining < blockSize ? remaining : blockSize;
+      buffer = await reader.read(wanted);
+      bufferStart = position;
+      final count = minimumBytes < buffer.length ? minimumBytes : buffer.length;
+      return Uint8List.sublistView(buffer, 0, count);
+    }
+
+    var duration = 0.0;
+    var frames = 0;
+    while (offset + 4 <= length) {
+      final header = await at(offset, 4);
+      if (header.length < 4) break;
+      final frame = _parseFrameHeader(
+        header[0],
+        header[1],
+        header[2],
+        offset,
+        length,
+      );
+      if (frame == null) {
+        offset++;
+        continue;
+      }
+      var skipVbr = false;
+      if (frames == 0) {
+        final probeLength = frame.sizeBytes < 44 ? frame.sizeBytes : 44;
+        final probe = await at(offset, probeLength);
+        skipVbr = isVbrHeaderFrame(
+          probe,
+          Mp3Frame(
+            offset: 0,
+            sizeBytes: frame.sizeBytes,
+            durationMs: frame.durationMs,
+            sampleRate: frame.sampleRate,
+            bitrateKbps: frame.bitrateKbps,
+          ),
+        );
+      }
+      if (!skipVbr) duration += frame.durationMs;
+      frames++;
+      offset += frame.sizeBytes;
+    }
+    if (frames == 0) return null;
+    return Mp3Info(durationMs: duration.round(), frameCount: frames);
+  } finally {
+    await reader.close();
+  }
+}
+
+class _Mp3ByteSpan {
+  _Mp3ByteSpan(this.offset, this.length);
+
+  final int offset;
+  int length;
+}
+
+class _IndexedMp3Range {
+  _IndexedMp3Range(this.range);
+
+  final Mp3SourceRange range;
+  final List<_Mp3ByteSpan> spans = [];
+  int frameCount = 0;
+  int sizeBytes = 0;
+  double durationMs = 0;
+
+  void addFrame(Mp3Frame frame) {
+    final previous = spans.lastOrNull;
+    if (previous != null && previous.offset + previous.length == frame.offset) {
+      previous.length += frame.sizeBytes;
+    } else {
+      spans.add(_Mp3ByteSpan(frame.offset, frame.sizeBytes));
+    }
+    frameCount++;
+    sizeBytes += frame.sizeBytes;
+    durationMs += frame.durationMs;
+  }
+}
+
+/// Losslessly composes [ranges] from one MP3 source into [outputPath].
+///
+/// The source is scanned once. Only compact byte spans for the requested whole
+/// frames are retained, then those spans are copied in caller order, including
+/// reordered or repeated ranges. ID3 data and a leading Xing/Info/VBRI frame
+/// are deliberately omitted because their metadata does not describe the new
+/// bitstream.
+///
+/// The destination is installed from `outputPath.tmp` only after every range
+/// has been copied successfully. Invalid ranges, cancellation, an unsupported
+/// source, or a range containing no complete frame returns null and leaves an
+/// existing destination untouched.
+Future<Mp3ComposeResult?> composeMp3File(
+  String inputPath,
+  String outputPath,
+  List<Mp3SourceRange> ranges, {
+  void Function(double fraction)? onProgress,
+  Future<void>? cancelSignal,
+}) async {
+  final orderedRanges = List<Mp3SourceRange>.of(ranges, growable: false);
+  if (orderedRanges.isEmpty ||
+      orderedRanges.any(
+        (range) => range.startMs < 0 || range.endMs <= range.startMs,
+      )) {
+    return null;
+  }
+
+  final input = File(inputPath);
+  final output = File(outputPath);
+  final normalizedInput = input.absolute.uri.normalizePath().toFilePath();
+  final normalizedOutput = output.absolute.uri.normalizePath().toFilePath();
+  if (normalizedInput == normalizedOutput || !await input.exists()) {
+    return null;
+  }
+  await output.parent.create(recursive: true);
+  final temporary = File('$outputPath.tmp');
+  if (await temporary.exists()) await temporary.delete();
+
+  var cancelled = false;
+  cancelSignal?.then<void>(
+    (_) => cancelled = true,
+    onError: (_, _) => cancelled = true,
+  );
+  RandomAccessFile? reader;
+  RandomAccessFile? writer;
+  var installed = false;
+  var lastProgress = -1.0;
+
+  void report(double fraction) {
+    final value = fraction.clamp(0.0, 1.0).toDouble();
+    if (value == 1 || value - lastProgress >= 0.01) {
+      lastProgress = value;
+      onProgress?.call(value);
+    }
+  }
+
+  try {
+    report(0);
+    reader = await input.open(mode: FileMode.read);
+    if (cancelled) return null;
+    final sourceLength = await reader.length();
+    final prefix = await reader.read(sourceLength < 10 ? sourceLength : 10);
+    var offset = id3v2Size(Uint8List.fromList(prefix));
+    if (offset > sourceLength) offset = 0;
+
+    var bufferStart = -1;
+    var scanBuffer = Uint8List(0);
+    Future<Uint8List> bytesAt(int position, int minimumBytes) async {
+      final relative = position - bufferStart;
+      if (relative >= 0 && relative + minimumBytes <= scanBuffer.length) {
+        return Uint8List.sublistView(
+          scanBuffer,
+          relative,
+          relative + minimumBytes,
+        );
+      }
+      await reader!.setPosition(position);
+      final remaining = sourceLength - position;
+      const blockSize = 64 * 1024;
+      final wanted = remaining < blockSize ? remaining : blockSize;
+      scanBuffer = await reader.read(wanted);
+      bufferStart = position;
+      final count = minimumBytes < scanBuffer.length
+          ? minimumBytes
+          : scanBuffer.length;
+      return Uint8List.sublistView(scanBuffer, 0, count);
+    }
+
+    final indexedByRange = <Mp3SourceRange, _IndexedMp3Range>{};
+    for (final range in orderedRanges) {
+      indexedByRange.putIfAbsent(range, () => _IndexedMp3Range(range));
+    }
+    final maxEndMs = indexedByRange.keys
+        .map((range) => range.endMs)
+        .reduce((first, second) => first > second ? first : second);
+
+    var currentMs = 0.0;
+    var firstFrame = true;
+    while (offset + 4 <= sourceLength && !cancelled) {
+      final header = await bytesAt(offset, 4);
+      if (header.length < 4) break;
+      final frame = _parseFrameHeader(
+        header[0],
+        header[1],
+        header[2],
+        offset,
+        sourceLength,
+      );
+      if (frame == null) {
+        offset++;
+        if (sourceLength > 0) report(offset / sourceLength * 0.5);
+        continue;
+      }
+
+      var vbrHeader = false;
+      if (firstFrame) {
+        final probeLength = frame.sizeBytes < 44 ? frame.sizeBytes : 44;
+        final probe = await bytesAt(offset, probeLength);
+        vbrHeader = isVbrHeaderFrame(
+          probe,
+          Mp3Frame(
+            offset: 0,
+            sizeBytes: frame.sizeBytes,
+            durationMs: frame.durationMs,
+            sampleRate: frame.sampleRate,
+            bitrateKbps: frame.bitrateKbps,
+          ),
+        );
+        firstFrame = false;
+      }
+
+      if (!vbrHeader) {
+        final frameStartMs = currentMs;
+        final frameEndMs = frameStartMs + frame.durationMs;
+        for (final indexed in indexedByRange.values) {
+          if (frameStartMs >= indexed.range.startMs &&
+              frameEndMs <= indexed.range.endMs + 1) {
+            indexed.addFrame(frame);
+          }
+        }
+        currentMs = frameEndMs;
+        if (currentMs > maxEndMs + 1) break;
+      }
+      offset += frame.sizeBytes;
+      if (sourceLength > 0) report(offset / sourceLength * 0.5);
+    }
+
+    if (cancelled ||
+        indexedByRange.values.any((indexed) => indexed.frameCount == 0)) {
+      return null;
+    }
+    final orderedIndex = [
+      for (final range in orderedRanges) indexedByRange[range]!,
+    ];
+    final outputBytes = orderedIndex.fold<int>(
+      0,
+      (total, indexed) => total + indexed.sizeBytes,
+    );
+    final outputFrames = orderedIndex.fold<int>(
+      0,
+      (total, indexed) => total + indexed.frameCount,
+    );
+    final outputDuration = orderedIndex.fold<double>(
+      0,
+      (total, indexed) => total + indexed.durationMs,
+    );
+    if (outputBytes <= 0 || outputFrames <= 0) return null;
+
+    report(0.5);
+    writer = await temporary.open(mode: FileMode.write);
+    final copyBuffer = Uint8List(128 * 1024);
+    var copiedBytes = 0;
+    for (final indexed in orderedIndex) {
+      for (final span in indexed.spans) {
+        await reader.setPosition(span.offset);
+        var remaining = span.length;
+        while (remaining > 0) {
+          if (cancelled) return null;
+          final count = remaining < copyBuffer.length
+              ? remaining
+              : copyBuffer.length;
+          final read = await reader.readInto(copyBuffer, 0, count);
+          if (read <= 0) {
+            throw FileSystemException(
+              'MP3 source changed while composing',
+              inputPath,
+            );
+          }
+          if (cancelled) return null;
+          await writer.writeFrom(copyBuffer, 0, read);
+          remaining -= read;
+          copiedBytes += read;
+          // Reserve 100% for the atomic install, not merely the final write.
+          report(0.5 + copiedBytes / outputBytes * 0.49);
+        }
+      }
+    }
+    if (cancelled || copiedBytes != outputBytes) return null;
+    await writer.flush();
+    await writer.close();
+    writer = null;
+    await reader.close();
+    reader = null;
+    if (cancelled) return null;
+
+    await temporary.rename(outputPath);
+    installed = true;
+    report(1);
+    return Mp3ComposeResult(
+      durationMs: outputDuration.round(),
+      frameCount: outputFrames,
+      sizeBytes: outputBytes,
+    );
+  } finally {
+    try {
+      await writer?.close();
+    } catch (_) {}
+    try {
+      await reader?.close();
+    } catch (_) {}
+    if (!installed) {
+      try {
+        if (await temporary.exists()) await temporary.delete();
+      } catch (_) {}
+    }
+  }
 }
 
 /// Losslessly trims [input] MP3 bytes to [startMs, endMs), returning the new
@@ -160,17 +520,16 @@ Future<bool> trimMp3File(
   String inputPath,
   String outputPath,
   int startMs,
-  int endMs,
-) async {
-  final input = File(inputPath);
-  if (!await input.exists()) return false;
-  final bytes = await input.readAsBytes();
-  final trimmed = trimMp3(bytes, startMs, endMs);
-  if (trimmed == null) return false;
-  final out = File(outputPath);
-  await out.parent.create(recursive: true);
-  final tmp = File('$outputPath.tmp');
-  await tmp.writeAsBytes(trimmed, flush: true);
-  await tmp.rename(outputPath);
-  return true;
+  int endMs, {
+  void Function(double fraction)? onProgress,
+  Future<void>? cancelSignal,
+}) async {
+  final result = await composeMp3File(
+    inputPath,
+    outputPath,
+    [(startMs: startMs, endMs: endMs)],
+    onProgress: onProgress,
+    cancelSignal: cancelSignal,
+  );
+  return result != null;
 }

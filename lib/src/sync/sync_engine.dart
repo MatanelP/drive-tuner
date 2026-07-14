@@ -8,6 +8,7 @@ library;
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../audio/id3.dart';
 import '../core/formats.dart';
@@ -117,6 +118,22 @@ class SyncEngine {
           throw Exception('Source file is missing');
         }
 
+        Uint8List? localArtwork;
+        var localArtworkMime = 'image/jpeg';
+        if (track.artworkPath.isNotEmpty) {
+          final artworkFile = File(track.artworkPath);
+          if (await artworkFile.exists() &&
+              await artworkFile.length() <= 10 * 1024 * 1024) {
+            localArtwork = await artworkFile.readAsBytes();
+            final lower = track.artworkPath.toLowerCase();
+            localArtworkMime = lower.endsWith('.png')
+                ? 'image/png'
+                : lower.endsWith('.webp')
+                ? 'image/webp'
+                : 'image/jpeg';
+          }
+        }
+
         // 1. Prepare the outgoing file in cache.
         final outPath = '$cacheDir/sync_${track.id}.mp3';
         prepared = File(outPath);
@@ -124,13 +141,23 @@ class SyncEngine {
 
         if (track.isMp3) {
           await source.copy(outPath);
+          final existingTags = await readTags(outPath);
           await writeTags(
             outPath,
             TrackTags(
               title: track.title,
               artist: track.artist,
               album: track.album,
+              albumArtist: track.albumArtist,
               trackNumber: track.trackNumber,
+              discNumber: track.discNumber,
+              genre: track.genre,
+              year: track.year,
+              comment: track.comment,
+              artwork: existingTags.artwork ?? localArtwork,
+              artworkMime: existingTags.artwork == null
+                  ? localArtworkMime
+                  : existingTags.artworkMime,
             ),
           );
         } else if (options.convertToMp3) {
@@ -151,7 +178,14 @@ class SyncEngine {
               title: track.title,
               artist: track.artist,
               album: track.album,
+              albumArtist: track.albumArtist,
               trackNumber: track.trackNumber,
+              discNumber: track.discNumber,
+              genre: track.genre,
+              year: track.year,
+              comment: track.comment,
+              artwork: localArtwork,
+              artworkMime: localArtworkMime,
             ),
           );
         } else {

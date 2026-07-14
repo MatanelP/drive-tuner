@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.gradle.api.tasks.Sync
 
 plugins {
     id("com.android.application")
@@ -30,11 +31,16 @@ val hasReleaseSigning =
 val isReleaseBundleTask = gradle.startParameter.taskNames.any {
     it.contains("bundleRelease", ignoreCase = true)
 }
+val jump3rSources by configurations.creating
+val generatedOpenSourceAssets = layout.buildDirectory.dir("generated/openSourceAssets")
+val stageJump3rSources by tasks.registering(Sync::class) {
+    from(jump3rSources)
+    into(generatedOpenSourceAssets.map { it.dir("open_source") })
+}
 
 android {
     namespace = "com.drivetuner.drive_tuner"
     compileSdk = 36
-    ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -52,20 +58,14 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk {
+            // The GitHub release channel intentionally publishes ARM64 APKs.
+            // This filters Flutter's runtime libraries without requiring any
+            // app-owned NDK or CMake sources.
             abiFilters += "arm64-v8a"
-        }
-        externalNativeBuild {
-            cmake {
-                abiFilters += "arm64-v8a"
-            }
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-        }
-    }
+    sourceSets.getByName("main").assets.srcDir(generatedOpenSourceAssets)
 
     signingConfigs {
         create("release") {
@@ -99,9 +99,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            ndk {
-                debugSymbolLevel = "SYMBOL_TABLE"
-            }
         }
     }
 }
@@ -113,4 +110,18 @@ flutter {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.documentfile:documentfile:1.0.1")
+    // Pure-Java port of LAME. The app uses only the mp3/mpg core through its
+    // primitive-PCM adapter; the desktop javax.sound.sampled facade is unused.
+    implementation("de.sciss:jump3r:1.0.5")
+    jump3rSources("de.sciss:jump3r:1.0.5:sources")
+    // Pure-Java/Kotlin Sonic time-stretching for pitch-preserving speed edits.
+    implementation("androidx.media3:media3-common:1.10.1")
+    // Official Android playback engine. Clipped MediaItems provide zero-encode
+    // structural previews and bounded playback of cached effect renders.
+    implementation("androidx.media3:media3-exoplayer:1.10.1")
+    testImplementation("junit:junit:4.13.2")
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(stageJump3rSources)
 }

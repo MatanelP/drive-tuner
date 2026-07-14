@@ -8,8 +8,10 @@ import 'package:flutter/widgets.dart';
 
 import '../audio/id3.dart' as id3;
 import '../audio/mp3.dart' as mp3;
+import '../core/formats.dart';
 import '../data/store.dart';
 import '../domain/models.dart';
+import '../editor/draft_store.dart';
 import '../net/downloader.dart';
 import '../net/podcast_resolver.dart';
 import '../net/rss.dart';
@@ -212,15 +214,25 @@ class LibraryController extends ChangeNotifier {
           failures++;
           continue;
         }
+        final tags = await _safeTags(path);
         await _add(
           Track(
             id: newId(),
             filePath: path,
-            title: meta.title.isEmpty
-                ? doc.name.replaceAll(RegExp(r'\.\w+$'), '')
-                : meta.title,
-            artist: meta.artist,
-            album: meta.album,
+            title: meta.title.isNotEmpty
+                ? meta.title
+                : tags.title.isNotEmpty
+                ? tags.title
+                : doc.name.replaceAll(RegExp(r'\.\w+$'), ''),
+            artist: meta.artist.isNotEmpty ? meta.artist : tags.artist,
+            album: meta.album.isNotEmpty ? meta.album : tags.album,
+            albumArtist: tags.albumArtist,
+            artworkPath: await _persistArtwork(tags),
+            trackNumber: tags.trackNumber,
+            discNumber: tags.discNumber,
+            genre: tags.genre,
+            year: tags.year,
+            comment: tags.comment,
             durationMs: meta.durationMs,
             sizeBytes: await File(path).length(),
             addedAt: DateTime.now(),
@@ -254,8 +266,7 @@ class LibraryController extends ChangeNotifier {
     // Fallback: pure-Dart MP3 inspection.
     try {
       if (path.toLowerCase().endsWith('.mp3')) {
-        final bytes = await File(path).readAsBytes();
-        final info = mp3.inspectMp3(bytes);
+        final info = await mp3.inspectMp3File(path);
         final tags = await id3.readTags(path);
         if (info != null) {
           return AudioMetadata(
@@ -268,6 +279,11 @@ class LibraryController extends ChangeNotifier {
       }
     } catch (_) {}
     return const AudioMetadata();
+  }
+
+  Future<id3.TrackTags> _safeTags(String path) async {
+    if (!path.toLowerCase().endsWith('.mp3')) return const id3.TrackTags();
+    return id3.readTags(path);
   }
 
   /// Downloads a direct audio URL into the library.
@@ -455,15 +471,35 @@ class LibraryController extends ChangeNotifier {
         }
       }
       final meta = await _safeMetadata(path);
+      final tags = await _safeTags(path);
       await _add(
         Track(
           id: newId(),
           filePath: path,
           title: streamTitle.isNotEmpty
               ? streamTitle
-              : (meta.title.isNotEmpty ? meta.title : 'Downloaded audio'),
-          artist: streamArtist.isNotEmpty ? streamArtist : meta.artist,
-          album: album.isNotEmpty ? album : meta.album,
+              : meta.title.isNotEmpty
+              ? meta.title
+              : tags.title.isNotEmpty
+              ? tags.title
+              : 'Downloaded audio',
+          artist: streamArtist.isNotEmpty
+              ? streamArtist
+              : meta.artist.isNotEmpty
+              ? meta.artist
+              : tags.artist,
+          album: album.isNotEmpty
+              ? album
+              : meta.album.isNotEmpty
+              ? meta.album
+              : tags.album,
+          albumArtist: tags.albumArtist,
+          artworkPath: await _persistArtwork(tags),
+          trackNumber: tags.trackNumber,
+          discNumber: tags.discNumber,
+          genre: tags.genre,
+          year: tags.year,
+          comment: tags.comment,
           artworkUrl: streamArtworkUrl,
           durationMs: meta.durationMs > 0 ? meta.durationMs : (durationMs ?? 0),
           sizeBytes: await File(path).length(),
@@ -514,16 +550,34 @@ class LibraryController extends ChangeNotifier {
     required String artist,
     required String album,
     required int trackNumber,
+    String? albumArtist,
+    int? discNumber,
+    String? genre,
+    int? year,
+    String? comment,
   }) async {
+    final nextAlbumArtist = albumArtist ?? track.albumArtist;
+    final nextDiscNumber = discNumber ?? track.discNumber;
+    final nextGenre = genre ?? track.genre;
+    final nextYear = year ?? track.year;
+    final nextComment = comment ?? track.comment;
     var ok = true;
     if (track.isMp3 && File(track.filePath).existsSync()) {
+      final existing = await id3.readTags(track.filePath);
       ok = await id3.writeTags(
         track.filePath,
         id3.TrackTags(
           title: title,
           artist: artist,
           album: album,
+          albumArtist: nextAlbumArtist,
           trackNumber: trackNumber,
+          discNumber: nextDiscNumber,
+          genre: nextGenre,
+          year: nextYear,
+          comment: nextComment,
+          artwork: existing.artwork,
+          artworkMime: existing.artworkMime,
         ),
       );
     }
@@ -533,7 +587,12 @@ class LibraryController extends ChangeNotifier {
       title: title,
       artist: artist,
       album: album,
+      albumArtist: nextAlbumArtist,
       trackNumber: trackNumber,
+      discNumber: nextDiscNumber,
+      genre: nextGenre,
+      year: nextYear,
+      comment: nextComment,
       status: TrackStatus.edited,
       sizeBytes: File(track.filePath).existsSync()
           ? File(track.filePath).lengthSync()
@@ -544,127 +603,499 @@ class LibraryController extends ChangeNotifier {
     return ok;
   }
 
-  /// Applies a destructive trim, replacing the track's file.
-  Future<String?> applyTrim(Track track, int startMs, int endMs) async {
-    if (endMs - startMs < 1000) return 'Selection must be at least 1 second';
+  /// Exports a non-destructive range edit as a new library track.
+  ///
+  /// The source file and source [Track] are never modified. MP3 sources take
+  /// the lossless frame-copy path; other Android-decodable formats are
+  /// rendered through the injected media gateway.
+  Future<({Track? track, String? error})> exportRange(
+    Track source, {
+    required int startMs,
+    required int endMs,
+    required String title,
+    String? artist,
+    String? album,
+    String? albumArtist,
+    int? trackNumber,
+    int? discNumber,
+    String? genre,
+    int? year,
+    String? comment,
+    int bitrateKbps = 320,
+  }) async {
+    if (startMs < 0 || endMs > source.durationMs || endMs - startMs < 1000) {
+      return (track: null, error: 'Selection must be at least 1 second');
+    }
+    final cleanTitle = title.trim();
+    if (cleanTitle.isEmpty) {
+      return (track: null, error: 'A title is required');
+    }
+
+    final cancel = Completer<void>();
+    var cancelled = false;
+    final task = activity.start(
+      AppTaskKind.edit,
+      'Exporting $cleanTitle',
+      detail: 'Preparing audio',
+      onCancel: () {
+        cancelled = true;
+        if (!cancel.isCompleted) cancel.complete();
+      },
+    );
     final outPath = '$audioDir/${newId()}.mp3';
+    final output = File(outPath);
     try {
-      if (track.isMp3) {
+      if (source.isMp3) {
+        activity.update(task, progress: 0.2, detail: 'Copying MP3 frames');
         final ok = await mp3.trimMp3File(
-          track.filePath,
+          source.filePath,
           outPath,
           startMs,
           endMs,
-        );
-        if (!ok) return 'Could not trim this file (unsupported MP3 data)';
-        await id3.writeTags(
-          outPath,
-          id3.TrackTags(
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
-            trackNumber: track.trackNumber,
+          cancelSignal: cancel.future,
+          onProgress: (fraction) => activity.update(
+            task,
+            progress: 0.05 + fraction * 0.8,
+            detail: 'Copying MP3 frames',
           ),
         );
+        if (cancelled) throw const _EditCancelled();
+        if (!ok) throw Exception('Unsupported or corrupt MP3 data');
       } else {
         await media.transcodeToMp3(
-          track.filePath,
+          source.filePath,
           outPath,
-          bitrateKbps: 320,
+          bitrateKbps: bitrateKbps,
           startMs: startMs,
           endMs: endMs,
+          cancelSignal: cancel.future,
+          onProgress: (fraction) => activity.update(
+            task,
+            progress: 0.05 + fraction * 0.8,
+            detail: 'Rendering audio',
+          ),
         );
       }
-      final index = tracks.indexWhere((t) => t.id == track.id);
-      if (index < 0) return 'Track no longer exists';
-      final old = tracks[index].filePath;
-      tracks[index] = tracks[index].copyWith(
-        filePath: outPath,
-        durationMs: endMs - startMs,
-        sizeBytes: await File(outPath).length(),
-        status: TrackStatus.edited,
-      );
-      notifyListeners();
-      await _save();
-      if (old != outPath) {
-        try {
-          await File(old).delete();
-        } catch (_) {}
+      if (cancelled) throw const _EditCancelled();
+      if (!await output.exists() || await output.length() <= 0) {
+        throw Exception('The exported file is empty');
       }
-      return null;
-    } catch (e) {
-      return 'Trim failed: $e';
+
+      activity.update(task, progress: 0.9, detail: 'Writing metadata');
+      final tags = id3.TrackTags(
+        title: cleanTitle,
+        artist: artist ?? source.artist,
+        album: album ?? source.album,
+        albumArtist: albumArtist ?? source.albumArtist,
+        trackNumber: trackNumber ?? source.trackNumber,
+        discNumber: discNumber ?? source.discNumber,
+        genre: genre ?? source.genre,
+        year: year ?? source.year,
+        comment: comment ?? source.comment,
+      );
+      final result = await _registerExportedAudio(
+        source: source,
+        outputPath: outPath,
+        expectedDurationMs: endMs - startMs,
+        tags: tags,
+        outputFormat: 'mp3',
+      );
+      activity.finish(task);
+      return (track: result, error: null);
+    } on _EditCancelled {
+      try {
+        await output.delete();
+      } catch (_) {}
+      activity.finish(task, state: AppTaskState.cancelled);
+      return (track: null, error: 'Export cancelled');
+    } catch (error) {
+      try {
+        if (await output.exists()) await output.delete();
+      } catch (_) {}
+      if (cancelled) {
+        activity.finish(task, state: AppTaskState.cancelled);
+        return (track: null, error: 'Export cancelled');
+      }
+      final message = 'Export failed: $error';
+      activity.finish(task, state: AppTaskState.failed, error: message);
+      return (track: null, error: message);
     }
   }
 
-  /// Splits a track at [pointsMs], producing "(Part n)" tracks.
-  Future<String?> splitTrack(Track track, List<int> pointsMs) async {
-    if (pointsMs.isEmpty) return 'No split points selected';
-    final bounds = [0, ...pointsMs..sort(), track.durationMs];
-    final created = <Track>[];
-    try {
-      for (var i = 0; i < bounds.length - 1; i++) {
-        final start = bounds[i];
-        final end = bounds[i + 1];
-        if (end - start < 1000) continue;
-        final outPath = '$audioDir/${newId()}.mp3';
-        if (track.isMp3) {
-          final ok = await mp3.trimMp3File(track.filePath, outPath, start, end);
-          if (!ok) continue;
-        } else {
-          await media.transcodeToMp3(
-            track.filePath,
-            outPath,
-            bitrateKbps: 320,
-            startMs: start,
-            endMs: end,
-          );
-        }
-        final title = '${track.title} (Part ${created.length + 1})';
-        await id3.writeTags(
-          outPath,
-          id3.TrackTags(
-            title: title,
-            artist: track.artist,
-            album: track.album,
-            trackNumber: created.length + 1,
-          ),
-        );
-        created.add(
-          Track(
-            id: newId(),
-            filePath: outPath,
-            title: title,
-            artist: track.artist,
-            album: track.album,
-            artworkUrl: track.artworkUrl,
-            trackNumber: created.length + 1,
-            durationMs: end - start,
-            sizeBytes: await File(outPath).length(),
-            originUrl: track.originUrl,
-            status: TrackStatus.edited,
-            addedAt: DateTime.now(),
-          ),
-        );
-      }
-      if (created.isEmpty) return 'Split produced no parts';
-      final index = tracks.indexWhere((t) => t.id == track.id);
-      if (index >= 0) {
-        tracks.removeAt(index);
-        tracks.insertAll(index, created);
-        try {
-          await File(track.filePath).delete();
-        } catch (_) {}
-      } else {
-        tracks.insertAll(0, created);
-      }
-      selectedIds.remove(track.id);
-      notifyListeners();
-      await _save();
-      return null;
-    } catch (e) {
-      return 'Split failed: $e';
+  /// Renders an editor timeline and adds the validated result as a new track.
+  Future<({Track? track, String? error})> exportAudioProject(
+    Track source, {
+    required List<Map<String, Object?>> clips,
+    required int durationMs,
+    required id3.TrackTags tags,
+    int bitrateKbps = 320,
+    String outputFormat = 'mp3',
+    int? outputSampleRate,
+    int? outputChannels,
+    bool writeId3v1 = true,
+    String? outputBaseName,
+  }) async {
+    final format = outputFormat.toLowerCase();
+    if (format != 'mp3' && format != 'wav') {
+      return (track: null, error: 'Unsupported export format');
     }
+    if (clips.isEmpty || durationMs < 1000) {
+      return (track: null, error: 'The project must contain at least 1 second');
+    }
+    if (tags.title.trim().isEmpty) {
+      return (track: null, error: 'A title is required');
+    }
+
+    final cancel = Completer<void>();
+    var cancelled = false;
+    final task = activity.start(
+      AppTaskKind.edit,
+      'Exporting ${tags.title.trim()}',
+      detail: 'Preparing timeline',
+      onCancel: () {
+        cancelled = true;
+        if (!cancel.isCompleted) cancel.complete();
+      },
+    );
+    final outPath = _availableExportPath(
+      format,
+      outputBaseName?.replaceAll('{title}', tags.title.trim()),
+    );
+    final output = File(outPath);
+    try {
+      await media.renderAudioProject(
+        clips,
+        outPath,
+        bitrateKbps: bitrateKbps,
+        outputFormat: format,
+        outputSampleRate: outputSampleRate,
+        outputChannels: outputChannels,
+        cancelSignal: cancel.future,
+        onProgress: (fraction, stage) => activity.update(
+          task,
+          progress: fraction.clamp(0.0, 0.9),
+          detail: switch (stage) {
+            'decoding' => 'Decoding sources',
+            'processing' => 'Applying edits',
+            'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
+            'finalizing' => 'Finalizing file',
+            _ => 'Rendering timeline',
+          },
+        ),
+      );
+      if (cancelled) throw const _EditCancelled();
+      if (!await output.exists() || await output.length() <= 0) {
+        throw Exception('The exported file is empty');
+      }
+      activity.update(
+        task,
+        progress: 0.93,
+        detail: format == 'mp3'
+            ? 'Writing metadata'
+            : 'Finalizing library item',
+      );
+      final result = await _registerExportedAudio(
+        source: source,
+        outputPath: outPath,
+        expectedDurationMs: durationMs,
+        tags: tags.copyWith(title: tags.title.trim()),
+        outputFormat: format,
+        writeId3v1: writeId3v1,
+      );
+      activity.finish(task);
+      return (track: result, error: null);
+    } on _EditCancelled {
+      try {
+        if (await output.exists()) await output.delete();
+      } catch (_) {}
+      activity.finish(task, state: AppTaskState.cancelled);
+      return (track: null, error: 'Export cancelled');
+    } catch (error) {
+      try {
+        if (await output.exists()) await output.delete();
+      } catch (_) {}
+      if (cancelled) {
+        activity.finish(task, state: AppTaskState.cancelled);
+        return (track: null, error: 'Export cancelled');
+      }
+      final message = 'Export failed: $error';
+      activity.finish(task, state: AppTaskState.failed, error: message);
+      return (track: null, error: message);
+    }
+  }
+
+  /// Renders marker regions as one transaction. No library items become
+  /// visible until every part has rendered successfully; registration errors
+  /// roll back files, artwork, and any tracks already added by this batch.
+  Future<({List<Track> tracks, String? error})> exportAudioProjectParts(
+    Track source, {
+    required List<
+      ({
+        List<Map<String, Object?>> clips,
+        int durationMs,
+        id3.TrackTags tags,
+        String outputBaseName,
+      })
+    >
+    parts,
+    int bitrateKbps = 320,
+    String outputFormat = 'mp3',
+    int? outputSampleRate,
+    int? outputChannels,
+    bool writeId3v1 = true,
+  }) async {
+    final format = outputFormat.toLowerCase();
+    if (format != 'mp3' && format != 'wav') {
+      return (tracks: const <Track>[], error: 'Unsupported export format');
+    }
+    if (parts.isEmpty ||
+        parts.any(
+          (part) =>
+              part.clips.isEmpty ||
+              part.durationMs < 1000 ||
+              part.tags.title.trim().isEmpty,
+        )) {
+      return (
+        tracks: const <Track>[],
+        error: 'Every part needs a title and at least 1 second of audio',
+      );
+    }
+
+    final cancel = Completer<void>();
+    var cancelled = false;
+    final task = activity.start(
+      AppTaskKind.edit,
+      'Exporting ${parts.length} audio parts',
+      detail: 'Preparing timeline',
+      onCancel: () {
+        cancelled = true;
+        if (!cancel.isCompleted) cancel.complete();
+      },
+    );
+    final stagedPaths = <String>[];
+    final finalPaths = <String>[];
+    try {
+      for (var index = 0; index < parts.length; index++) {
+        final part = parts[index];
+        final stagePath =
+            '$audioDir/.editor-part-${newId()}-${index + 1}.$format';
+        stagedPaths.add(stagePath);
+        await media.renderAudioProject(
+          part.clips,
+          stagePath,
+          bitrateKbps: bitrateKbps,
+          outputFormat: format,
+          outputSampleRate: outputSampleRate,
+          outputChannels: outputChannels,
+          cancelSignal: cancel.future,
+          onProgress: (fraction, stage) => activity.update(
+            task,
+            progress:
+                ((index + fraction.clamp(0.0, 1.0)) / parts.length) * 0.85,
+            detail:
+                'Part ${index + 1} of ${parts.length} · '
+                '${switch (stage) {
+                  'decoding' => 'Decoding sources',
+                  'processing' => 'Applying edits',
+                  'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
+                  'finalizing' => 'Finalizing file',
+                  _ => 'Rendering timeline',
+                }}',
+          ),
+        );
+        if (cancelled) throw const _EditCancelled();
+        final staged = File(stagePath);
+        if (!await staged.exists() || await staged.length() <= 0) {
+          throw Exception('Part ${index + 1} is empty');
+        }
+      }
+
+      final registered = <Track>[];
+      for (var index = 0; index < parts.length; index++) {
+        if (cancelled) throw const _EditCancelled();
+        final part = parts[index];
+        final finalPath = _availableExportPath(
+          format,
+          part.outputBaseName.replaceAll('{title}', part.tags.title.trim()),
+        );
+        await File(stagedPaths[index]).rename(finalPath);
+        finalPaths.add(finalPath);
+        activity.update(
+          task,
+          progress: 0.85 + ((index + 0.5) / parts.length) * 0.14,
+          detail: 'Registering part ${index + 1} of ${parts.length}',
+        );
+        registered.add(
+          await _registerExportedAudio(
+            source: source,
+            outputPath: finalPath,
+            expectedDurationMs: part.durationMs,
+            tags: part.tags.copyWith(title: part.tags.title.trim()),
+            outputFormat: format,
+            writeId3v1: writeId3v1,
+          ),
+        );
+      }
+      activity.finish(task);
+      return (tracks: registered, error: null);
+    } on _EditCancelled {
+      await _rollbackAudioPartExport(stagedPaths, finalPaths);
+      activity.finish(task, state: AppTaskState.cancelled);
+      return (tracks: const <Track>[], error: 'Export cancelled');
+    } catch (error) {
+      await _rollbackAudioPartExport(stagedPaths, finalPaths);
+      if (cancelled) {
+        activity.finish(task, state: AppTaskState.cancelled);
+        return (tracks: const <Track>[], error: 'Export cancelled');
+      }
+      final message = 'Export failed: $error';
+      activity.finish(task, state: AppTaskState.failed, error: message);
+      return (tracks: const <Track>[], error: message);
+    }
+  }
+
+  Future<void> _rollbackAudioPartExport(
+    List<String> stagedPaths,
+    List<String> finalPaths,
+  ) async {
+    final pathSet = finalPaths.toSet();
+    final added = tracks
+        .where((track) => pathSet.contains(track.filePath))
+        .toList(growable: false);
+    if (added.isNotEmpty) {
+      final ids = added.map((track) => track.id).toSet();
+      tracks.removeWhere((track) => ids.contains(track.id));
+      selectedIds.removeAll(ids);
+      notifyListeners();
+      try {
+        await _save();
+      } catch (_) {}
+    }
+    for (final track in added) {
+      if (track.artworkPath.isNotEmpty) {
+        try {
+          await File(track.artworkPath).delete();
+        } catch (_) {}
+      }
+    }
+    for (final path in {...stagedPaths, ...finalPaths}) {
+      try {
+        final file = File(path);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+  }
+
+  String _availableExportPath(String format, String? requestedName) {
+    final requested = requestedName?.trim();
+    if (requested == null || requested.isEmpty) {
+      return '$audioDir/${newId()}.$format';
+    }
+    var base = sanitizeFileName(requested);
+    final suffix = '.$format';
+    if (base.toLowerCase().endsWith(suffix)) {
+      base = base.substring(0, base.length - suffix.length);
+    }
+    if (base.isEmpty) base = 'track';
+    var candidate = '$audioDir/$base$suffix';
+    var copy = 2;
+    while (File(candidate).existsSync()) {
+      candidate = '$audioDir/$base ($copy)$suffix';
+      copy++;
+    }
+    return candidate;
+  }
+
+  Future<Track> _registerExportedAudio({
+    required Track source,
+    required String outputPath,
+    required int expectedDurationMs,
+    required id3.TrackTags tags,
+    required String outputFormat,
+    bool writeId3v1 = true,
+  }) async {
+    var effectiveTags = tags;
+    if (outputFormat == 'mp3') {
+      if (effectiveTags.artwork == null && source.isMp3) {
+        final sourceTags = await id3.readTags(source.filePath);
+        effectiveTags = effectiveTags.copyWith(
+          artwork: sourceTags.artwork,
+          artworkMime: sourceTags.artworkMime,
+        );
+      }
+      if (!await id3.writeTags(
+        outputPath,
+        effectiveTags,
+        writeId3v1: writeId3v1,
+      )) {
+        throw Exception('Could not write MP3 metadata');
+      }
+    }
+    final inspected = await _safeMetadata(outputPath);
+    if (inspected.durationMs <= 0) {
+      throw Exception('The exported audio could not be decoded');
+    }
+    final file = File(outputPath);
+    final result = Track(
+      id: newId(),
+      filePath: outputPath,
+      title: effectiveTags.title,
+      artist: effectiveTags.artist,
+      album: effectiveTags.album,
+      albumArtist: effectiveTags.albumArtist,
+      artworkUrl: tags.artwork?.isEmpty == true ? '' : source.artworkUrl,
+      artworkPath: await _persistArtwork(effectiveTags, fallback: source),
+      trackNumber: effectiveTags.trackNumber,
+      discNumber: effectiveTags.discNumber,
+      genre: effectiveTags.genre,
+      year: effectiveTags.year,
+      comment: effectiveTags.comment,
+      // Encoded MP3 containers include delay/padding frames even though the
+      // finalized LAME tag lets decoders output the exact edited samples.
+      // Keep the non-destructive timeline duration as the library truth.
+      durationMs: expectedDurationMs > 0
+          ? expectedDurationMs
+          : inspected.durationMs,
+      sizeBytes: await file.length(),
+      originUrl: source.originUrl,
+      status: TrackStatus.edited,
+      addedAt: DateTime.now(),
+    );
+    await _add(result);
+    return result;
+  }
+
+  Future<String> _persistArtwork(id3.TrackTags tags, {Track? fallback}) async {
+    var artwork = tags.artwork;
+    var mime = tags.artworkMime;
+    if (artwork == null &&
+        fallback != null &&
+        fallback.artworkPath.isNotEmpty) {
+      final sourceFile = File(fallback.artworkPath);
+      if (await sourceFile.exists() &&
+          await sourceFile.length() <= 10 * 1024 * 1024) {
+        artwork = await sourceFile.readAsBytes();
+        final lower = fallback.artworkPath.toLowerCase();
+        mime = lower.endsWith('.png')
+            ? 'image/png'
+            : lower.endsWith('.webp')
+            ? 'image/webp'
+            : 'image/jpeg';
+      }
+    }
+    if (artwork == null ||
+        artwork.isEmpty ||
+        artwork.length > 10 * 1024 * 1024) {
+      return '';
+    }
+    final extension = switch (mime.toLowerCase()) {
+      'image/png' => 'png',
+      'image/webp' => 'webp',
+      _ => 'jpg',
+    };
+    final path = '$audioDir/${newId()}_cover.$extension';
+    await File(path).writeAsBytes(artwork, flush: true);
+    return path;
   }
 
   /// Soft-deletes with a 5-second undo window.
@@ -694,6 +1125,11 @@ class LibraryController extends ChangeNotifier {
       try {
         File(track.filePath).deleteSync();
       } catch (_) {}
+      if (track.artworkPath.isNotEmpty) {
+        try {
+          File(track.artworkPath).deleteSync();
+        } catch (_) {}
+      }
     }
     _pendingUndo = [];
   }
@@ -710,44 +1146,210 @@ class LibraryController extends ChangeNotifier {
   }
 }
 
+class _EditCancelled implements Exception {
+  const _EditCancelled();
+}
+
 // ---------------------------------------------------------------------------
 
 class PlayerController extends ChangeNotifier {
   PlayerController(this._player) {
     _sub = _player.states.listen((s) {
-      state = s;
+      final pending = _pendingSeekMs;
+      final pendingRequest = _pendingSeekRequestId;
+      if (_disposed) return;
+      final eventPath = s.trackPath;
+      if (eventPath == null) {
+        currentPath = null;
+      } else if (currentPath == null || currentPath == eventPath) {
+        // Restore an optimistically selected identity after a transient null,
+        // but never let a late event from a replaced player take ownership.
+        currentPath = eventPath;
+      } else {
+        return;
+      }
+      if (pending != null &&
+          pendingRequest != null &&
+          s.trackPath == currentPath) {
+        if (s.seekRequestId >= pendingRequest) {
+          _lastCompletedSeekRequestId = s.seekRequestId;
+          _clearPendingSeek();
+          state = s;
+        } else {
+          // MediaPlayer.seekTo is asynchronous and can publish its previous
+          // position immediately. Keep the last requested position visible
+          // until the platform reports that the seek has landed.
+          state = PlayerState(
+            isPlaying: s.isPlaying,
+            positionMs: pending,
+            durationMs: s.durationMs,
+            trackPath: s.trackPath,
+            seekRequestId: s.seekRequestId,
+          );
+        }
+      } else {
+        _clearPendingSeek();
+        final staleCompletedSeek =
+            s.trackPath == currentPath &&
+            s.seekRequestId < _lastCompletedSeekRequestId;
+        if (staleCompletedSeek) {
+          state = PlayerState(
+            isPlaying: s.isPlaying,
+            positionMs: state.positionMs,
+            durationMs: s.durationMs,
+            trackPath: s.trackPath,
+            seekRequestId: _lastCompletedSeekRequestId,
+          );
+        } else {
+          if (s.seekRequestId > _lastCompletedSeekRequestId) {
+            _lastCompletedSeekRequestId = s.seekRequestId;
+          }
+          state = s;
+        }
+      }
       notifyListeners();
     }, onError: (_) {});
   }
 
   final PlayerGateway _player;
   StreamSubscription? _sub;
+  Timer? _seekGuardTimer;
+  int? _pendingSeekMs;
+  int? _pendingSeekRequestId;
+  int _lastCompletedSeekRequestId = 0;
+  int _seekGeneration = 0;
+  bool _disposed = false;
   PlayerState state = const PlayerState();
   String? currentPath;
 
+  void _clearPendingSeek() {
+    _pendingSeekMs = null;
+    _pendingSeekRequestId = null;
+    _seekGuardTimer?.cancel();
+    _seekGuardTimer = null;
+  }
+
   bool isCurrent(Track t) => currentPath == t.filePath;
+
+  Future<void> play(
+    Track track, {
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) async {
+    try {
+      _clearPendingSeek();
+      _lastCompletedSeekRequestId = 0;
+      currentPath = track.filePath;
+      if (!_disposed) notifyListeners();
+      await _player.play(
+        track.filePath,
+        startMs: startMs,
+        endMs: endMs,
+        loop: loop,
+      );
+    } catch (_) {
+      if (!_disposed && currentPath == track.filePath) {
+        currentPath = null;
+        state = const PlayerState();
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> playClipSequence({
+    required String sourcePath,
+    required String playbackId,
+    required List<PlayerClipRange> clips,
+    int startMs = 0,
+    int? endMs,
+    bool loop = false,
+  }) async {
+    try {
+      _clearPendingSeek();
+      _lastCompletedSeekRequestId = 0;
+      currentPath = playbackId;
+      if (!_disposed) notifyListeners();
+      await _player.playClipSequence(
+        sourcePath: sourcePath,
+        playbackId: playbackId,
+        clips: clips,
+        startMs: startMs,
+        endMs: endMs,
+        loop: loop,
+      );
+    } catch (_) {
+      if (!_disposed && currentPath == playbackId) {
+        currentPath = null;
+        state = const PlayerState();
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> setLoop(bool loop) async {
+    if (currentPath == null) return;
+    try {
+      await _player.setLoop(loop);
+    } catch (_) {}
+  }
 
   Future<void> toggle(Track track) async {
     try {
       if (isCurrent(track)) {
         state.isPlaying ? await _player.pause() : await _player.resume();
       } else {
-        currentPath = track.filePath;
-        notifyListeners();
-        await _player.play(track.filePath);
+        await play(track);
       }
     } catch (_) {}
   }
 
   Future<void> seek(int ms) async {
+    if (currentPath == null) return;
+    var target = ms < 0 ? 0 : ms;
+    if (state.durationMs > 0 && target > state.durationMs) {
+      target = state.durationMs;
+    }
+    final generation = ++_seekGeneration;
+    _pendingSeekMs = target;
+    _pendingSeekRequestId = generation;
+    state = PlayerState(
+      isPlaying: state.isPlaying,
+      positionMs: target,
+      durationMs: state.durationMs,
+      trackPath: state.trackPath ?? currentPath,
+      seekRequestId: state.seekRequestId,
+    );
+    if (!_disposed) notifyListeners();
+    _seekGuardTimer?.cancel();
+    _seekGuardTimer = Timer(const Duration(seconds: 1), () {
+      if (_disposed ||
+          _seekGeneration != generation ||
+          _pendingSeekRequestId != generation) {
+        return;
+      }
+      _lastCompletedSeekRequestId = generation;
+      _clearPendingSeek();
+      notifyListeners();
+    });
     try {
-      await _player.seek(ms);
-    } catch (_) {}
+      await _player.seek(target, requestId: generation);
+    } catch (_) {
+      if (!_disposed &&
+          _seekGeneration == generation &&
+          _pendingSeekRequestId == generation) {
+        _clearPendingSeek();
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> stop() async {
+    _seekGeneration++;
+    _clearPendingSeek();
+    _lastCompletedSeekRequestId = 0;
     currentPath = null;
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     try {
       await _player.stop();
     } catch (_) {}
@@ -755,6 +1357,10 @@ class PlayerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _seekGeneration++;
+    _clearPendingSeek();
+    _seekGuardTimer?.cancel();
     _sub?.cancel();
     super.dispose();
   }
@@ -1440,6 +2046,7 @@ class AppServices {
     required this.transfer,
     required this.media,
     required this.share,
+    required this.editorDrafts,
   });
 
   final SettingsController settings;
@@ -1451,6 +2058,7 @@ class AppServices {
   final TransferController transfer;
   final MediaGateway media;
   final ShareGateway share;
+  final EditorDraftStore editorDrafts;
 
   Future<void> importLinkFromText(
     String input, {
@@ -1492,6 +2100,7 @@ class AppServices {
 
     final activity = ActivityController(gateways);
     final settings = SettingsController(store);
+    final editorDrafts = EditorDraftStore(store);
     final library = LibraryController(
       store: store,
       saf: gateways,
@@ -1523,7 +2132,11 @@ class AppServices {
       cacheDir: dirs.cacheDir,
     );
 
-    await Future.wait([settings.load(), library.load()]);
+    await Future.wait([settings.load(), library.load(), editorDrafts.load()]);
+    await editorDrafts.retainTrackIds({
+      for (final track in library.tracks) track.id,
+    });
+    await editorDrafts.pruneArtworkFiles(audioDir);
     await podcasts.load();
     await drive.init();
 
@@ -1537,6 +2150,7 @@ class AppServices {
       transfer: transfer,
       media: gateways,
       share: gateways,
+      editorDrafts: editorDrafts,
     );
   }
 }

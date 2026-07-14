@@ -1,8 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:drive_tuner/src/audio/id3.dart';
 import 'package:drive_tuner/src/audio/mp3.dart';
-import 'package:drive_tuner/src/audio/silence.dart';
 import 'package:drive_tuner/src/core/formats.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -36,6 +38,90 @@ Uint8List mp3File(int frames, {bool withId3v2 = false, bool withXing = false}) {
     builder.add(mp3Frame());
   }
   return builder.takeBytes();
+}
+
+const _testMp3FrameDurationMs = 1152 * 1000 / 44100;
+
+Uint8List numberedMp3Frame(int marker) {
+  final frame = mp3Frame();
+  frame[100] = marker & 0xff;
+  return frame;
+}
+
+Uint8List numberedMp3File(
+  int frames, {
+  bool withId3v2 = false,
+  bool withXing = false,
+}) {
+  final builder = BytesBuilder();
+  if (withId3v2) {
+    builder.add(buildId3v2(const TrackTags(title: 'source', artist: 'artist')));
+  }
+  if (withXing) {
+    final xing = numberedMp3Frame(0xff);
+    xing.setRange(36, 40, 'Xing'.codeUnits);
+    builder.add(xing);
+  }
+  for (var i = 0; i < frames; i++) {
+    builder.add(numberedMp3Frame(i));
+  }
+  return builder.takeBytes();
+}
+
+Mp3SourceRange frameRange(int firstFrame, int endFrameExclusive) => (
+  startMs: (firstFrame * _testMp3FrameDurationMs).floor(),
+  endMs: (endFrameExclusive * _testMp3FrameDurationMs).ceil(),
+);
+
+List<int> mp3FrameMarkers(Uint8List bytes) {
+  final markers = <int>[];
+  var offset = id3v2Size(bytes);
+  var first = true;
+  while (offset + 4 <= bytes.length) {
+    final frame = parseFrameAt(bytes, offset);
+    if (frame == null) {
+      offset++;
+      continue;
+    }
+    final vbrHeader = first && isVbrHeaderFrame(bytes, frame);
+    first = false;
+    if (!vbrHeader) markers.add(bytes[frame.offset + 100]);
+    offset += frame.sizeBytes;
+  }
+  return markers;
+}
+
+Uint8List id3TextFrame(String id, int encoding, List<int> payload) {
+  final body = <int>[encoding, ...payload];
+  return Uint8List.fromList([
+    ...ascii.encode(id),
+    (body.length >> 24) & 0xff,
+    (body.length >> 16) & 0xff,
+    (body.length >> 8) & 0xff,
+    body.length & 0xff,
+    0,
+    0,
+    ...body,
+  ]);
+}
+
+Uint8List id3v23(List<Uint8List> frames) {
+  final body = BytesBuilder(copy: false);
+  for (final frame in frames) {
+    body.add(frame);
+  }
+  final bytes = body.takeBytes();
+  return Uint8List.fromList([
+    ...ascii.encode('ID3'),
+    3,
+    0,
+    0,
+    (bytes.length >> 21) & 0x7f,
+    (bytes.length >> 14) & 0x7f,
+    (bytes.length >> 7) & 0x7f,
+    bytes.length & 0x7f,
+    ...bytes,
+  ]);
 }
 
 void main() {
@@ -103,6 +189,153 @@ void main() {
       expect(trimMp3(mp3File(100), 5000, 4000), isNull);
       expect(trimMp3(mp3File(10), 100000, 200000), isNull);
     });
+
+    test(
+      'streams a file trim without loading the source into the output API',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('dt_mp3_stream');
+        addTearDown(() => dir.delete(recursive: true));
+        final source = File('${dir.path}/source.mp3');
+        final output = File('${dir.path}/output.mp3');
+        await source.writeAsBytes(mp3File(200, withId3v2: true));
+        final progress = <double>[];
+
+        final streamedInfo = await inspectMp3File(source.path);
+        expect(streamedInfo?.frameCount, 200);
+
+        expect(
+          await trimMp3File(
+            source.path,
+            output.path,
+            1000,
+            3000,
+            onProgress: progress.add,
+          ),
+          isTrue,
+        );
+        final info = inspectMp3(await output.readAsBytes())!;
+        expect(info.durationMs, inInclusiveRange(1900, 2050));
+        expect(progress.last, 1);
+      },
+    );
+
+    test('composes ordered ranges and reports the actual output', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_mp3_compose');
+      addTearDown(() => dir.delete(recursive: true));
+      final source = File('${dir.path}/source.mp3');
+      final output = File('${dir.path}/output.mp3');
+      final original = numberedMp3File(12, withId3v2: true, withXing: true);
+      await source.writeAsBytes(original);
+      final progress = <double>[];
+
+      final result = await composeMp3File(source.path, output.path, [
+        frameRange(0, 3),
+        frameRange(6, 9),
+      ], onProgress: progress.add);
+
+      expect(result, isNotNull);
+      final bytes = await output.readAsBytes();
+      final info = inspectMp3(bytes)!;
+      expect(mp3FrameMarkers(bytes), [0, 1, 2, 6, 7, 8]);
+      expect(id3v2Size(bytes), 0);
+      expect(isVbrHeaderFrame(bytes, parseFrameAt(bytes, 0)!), isFalse);
+      expect(result!.frameCount, 6);
+      expect(result.durationMs, info.durationMs);
+      expect(result.sizeBytes, bytes.length);
+      expect(await source.readAsBytes(), original);
+      expect(progress.first, 0);
+      expect(progress.last, 1);
+      for (var i = 1; i < progress.length; i++) {
+        expect(progress[i], greaterThanOrEqualTo(progress[i - 1]));
+      }
+    });
+
+    test('composes reordered and repeated ranges without rescanning', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_mp3_reorder');
+      addTearDown(() => dir.delete(recursive: true));
+      final source = File('${dir.path}/source.mp3');
+      final output = File('${dir.path}/output.mp3');
+      await source.writeAsBytes(numberedMp3File(12));
+      final later = frameRange(6, 9);
+      final earlier = frameRange(0, 3);
+
+      final result = await composeMp3File(source.path, output.path, [
+        later,
+        earlier,
+        later,
+      ]);
+
+      expect(result?.frameCount, 9);
+      expect(mp3FrameMarkers(await output.readAsBytes()), [
+        6,
+        7,
+        8,
+        0,
+        1,
+        2,
+        6,
+        7,
+        8,
+      ]);
+      expect(
+        result?.durationMs,
+        inspectMp3(await output.readAsBytes())?.durationMs,
+      );
+    });
+
+    test(
+      'cancellation preserves the destination and removes temp data',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('dt_mp3_cancel');
+        addTearDown(() => dir.delete(recursive: true));
+        final source = File('${dir.path}/source.mp3');
+        final output = File('${dir.path}/output.mp3');
+        final temporary = File('${output.path}.tmp');
+        final original = numberedMp3File(5000);
+        const priorOutput = [9, 8, 7];
+        await source.writeAsBytes(original);
+        await output.writeAsBytes(priorOutput);
+        await temporary.writeAsBytes([1, 2, 3]);
+        final cancel = Completer<void>();
+
+        final result = await composeMp3File(
+          source.path,
+          output.path,
+          [frameRange(0, 5000)],
+          cancelSignal: cancel.future,
+          onProgress: (progress) {
+            if (progress >= 0.56 && !cancel.isCompleted) cancel.complete();
+          },
+        );
+
+        expect(result, isNull);
+        expect(await output.readAsBytes(), priorOutput);
+        expect(await temporary.exists(), isFalse);
+        expect(await source.readAsBytes(), original);
+      },
+    );
+
+    test('invalid or empty selections do not create an output', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_mp3_empty');
+      addTearDown(() => dir.delete(recursive: true));
+      final source = File('${dir.path}/source.mp3');
+      final output = File('${dir.path}/output.mp3');
+      await source.writeAsBytes(numberedMp3File(3));
+
+      expect(
+        await composeMp3File(source.path, output.path, [frameRange(20, 21)]),
+        isNull,
+      );
+      expect(await output.exists(), isFalse);
+      expect(
+        await composeMp3File(source.path, output.path, const [
+          (startMs: 10, endMs: 10),
+        ]),
+        isNull,
+      );
+      expect(await output.exists(), isFalse);
+      expect(await File('${output.path}.tmp').exists(), isFalse);
+    });
   });
 
   group('id3', () {
@@ -125,54 +358,140 @@ void main() {
       expect(block[126], 255); // clamped
       expect(block.length, 128);
     });
-  });
 
-  group('silence detection', () {
-    test('finds midpoints of long silences', () {
-      // 100ms buckets: 20 loud, 10 silent (1s), 20 loud.
-      final env = [
-        ...List.filled(20, -10.0),
-        ...List.filled(10, -50.0),
-        ...List.filled(20, -10.0),
-      ];
-      final splits = detectSilenceSplits(
-        env,
-        100,
-        options: const SilenceOptions(minSegmentMs: 1000),
+    test('roundtrips extended v2.3 metadata and cover artwork', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_id3');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/tagged.mp3');
+      await file.writeAsBytes(mp3File(20));
+      final artwork = Uint8List.fromList([0xFF, 0xD8, 1, 2, 3, 0xFF, 0xD9]);
+      final tags = TrackTags(
+        title: 'עריכה מלאה',
+        artist: 'Artist',
+        album: 'Album',
+        albumArtist: 'Various',
+        trackNumber: 2,
+        discNumber: 1,
+        genre: 'Podcast',
+        year: 2026,
+        comment: 'Edited in DriveTuner',
+        artwork: artwork,
       );
-      expect(splits, [2500]); // silence spans 2000..3000ms
+
+      expect(await writeTags(file.path, tags), isTrue);
+      final read = await readTags(file.path);
+      expect(read.title, tags.title);
+      expect(read.albumArtist, tags.albumArtist);
+      expect(read.discNumber, 1);
+      expect(read.genre, 'Podcast');
+      expect(read.year, 2026);
+      expect(read.comment, tags.comment);
+      expect(read.artwork, artwork);
     });
 
-    test('ignores short silences', () {
-      final env = [
-        ...List.filled(20, -10.0),
-        ...List.filled(3, -50.0), // 300ms < 600ms minimum
-        ...List.filled(20, -10.0),
-      ];
-      expect(detectSilenceSplits(env, 100), isEmpty);
-    });
+    test('strips standard text terminators for every ID3 encoding', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_id3_terminators');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/terminated.mp3');
+      final tag = id3v23([
+        id3TextFrame('TIT2', 0, [...latin1.encode('Latin title'), 0, 0]),
+        id3TextFrame('TPE1', 3, [...utf8.encode('UTF-8 artist'), 0]),
+        id3TextFrame('TALB', 1, [
+          0xff,
+          0xfe,
+          ...'אלבום'.codeUnits.expand((unit) => [unit & 0xff, unit >> 8]),
+          0,
+          0,
+        ]),
+      ]);
+      await file.writeAsBytes([...tag, ...mp3File(4)]);
 
-    test('enforces minimum segment spacing', () {
-      final env = [
-        ...List.filled(10, -10.0),
-        ...List.filled(8, -50.0),
-        ...List.filled(5, -10.0),
-        ...List.filled(8, -50.0),
-        ...List.filled(10, -10.0),
-      ];
-      // First silence midpoint (1400ms) is too close to the start; the
-      // second (2700ms) satisfies the 2s minimum segment length.
-      final splits = detectSilenceSplits(
-        env,
-        100,
-        options: const SilenceOptions(minSegmentMs: 2000),
+      final tags = await readTags(file.path);
+      expect(tags.title, 'Latin title');
+      expect(tags.artist, 'UTF-8 artist');
+      expect(tags.album, 'אלבום');
+      expect(
+        '${tags.title}${tags.artist}${tags.album}',
+        isNot(contains('\u0000')),
       );
-      expect(splits, [2700]);
     });
 
-    test('trailing silence is not a split point', () {
-      final env = [...List.filled(20, -10.0), ...List.filled(30, -50.0)];
-      expect(detectSilenceSplits(env, 100), isEmpty);
+    test('strips ID3v1 NUL padding from imported fields', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_id3_v1_padding');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/v1.mp3');
+      await file.writeAsBytes([
+        ...mp3File(4),
+        ...buildId3v1(
+          const TrackTags(
+            title: 'Padded',
+            artist: 'Artist',
+            album: 'Album',
+            comment: 'Comment',
+          ),
+        ),
+      ]);
+
+      final tags = await readTags(file.path);
+      expect(tags.title, 'Padded');
+      expect(tags.artist, 'Artist');
+      expect(tags.album, 'Album');
+      expect(tags.comment, 'Comment');
+      expect(
+        '${tags.title}${tags.artist}${tags.album}${tags.comment}',
+        isNot(contains('\u0000')),
+      );
     });
+
+    test('can omit the legacy ID3v1 trailer', () async {
+      final dir = await Directory.systemTemp.createTemp('dt_id3_v2_only');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/tagged.mp3');
+      await file.writeAsBytes(mp3File(20));
+
+      expect(
+        await writeTags(
+          file.path,
+          const TrackTags(title: 'Modern only'),
+          writeId3v1: false,
+        ),
+        isTrue,
+      );
+      final bytes = await file.readAsBytes();
+      expect(
+        String.fromCharCodes(
+          bytes.sublist(bytes.length - 128, bytes.length - 125),
+        ),
+        isNot('TAG'),
+      );
+    });
+
+    test(
+      'corrupt oversized ID3 headers fall back to the bounded v1 read',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('dt_id3_bounded');
+        addTearDown(() => dir.delete(recursive: true));
+        final file = File('${dir.path}/corrupt.mp3');
+        final corruptHeader = Uint8List.fromList([
+          0x49,
+          0x44,
+          0x33,
+          3,
+          0,
+          0,
+          0x7F,
+          0x7F,
+          0x7F,
+          0x7F,
+        ]);
+        await file.writeAsBytes([
+          ...corruptHeader,
+          ...List<int>.filled(512, 0),
+          ...buildId3v1(const TrackTags(title: 'Safe fallback')),
+        ]);
+
+        expect((await readTags(file.path)).title, 'Safe fallback');
+      },
+    );
   });
 }

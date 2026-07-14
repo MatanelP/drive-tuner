@@ -1,6 +1,7 @@
 /// Shared UI building blocks.
 library;
 
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'dart:math' as math;
 
@@ -142,12 +143,14 @@ class ArtworkTile extends StatelessWidget {
     super.key,
     required this.name,
     this.imageUrl = '',
+    this.imagePath = '',
     this.size = 48,
     this.icon = Icons.music_note_outlined,
   });
 
   final String name;
   final String imageUrl;
+  final String imagePath;
   final double size;
   final IconData icon;
 
@@ -177,7 +180,13 @@ class ArtworkTile extends StatelessWidget {
       child: SizedBox(
         width: size,
         height: size,
-        child: imageUrl.trim().isEmpty
+        child: imagePath.trim().isNotEmpty
+            ? Image.file(
+                File(imagePath),
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => fallback,
+              )
+            : imageUrl.trim().isEmpty
             ? fallback
             : Image.network(
                 imageUrl,

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:drive_tuner/src/controllers/controllers.dart';
 import 'package:drive_tuner/src/data/store.dart';
+import 'package:drive_tuner/src/editor/draft_store.dart';
 import 'package:drive_tuner/src/net/downloader.dart';
 import 'package:drive_tuner/src/net/podcast_resolver.dart';
 import 'package:drive_tuner/src/net/rss.dart';
@@ -375,6 +376,9 @@ void main() {
       ),
       media: media,
       share: FakeShare(),
+      editorDrafts: EditorDraftStore(
+        JsonStore(Directory('${dir.path}/editor-projects')),
+      ),
     );
     final reports = <String>[];
 

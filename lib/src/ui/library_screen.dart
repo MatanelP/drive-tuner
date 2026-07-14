@@ -9,7 +9,7 @@ import '../net/downloader.dart';
 import '../theme/theme.dart';
 import 'podcasts_screen.dart';
 import 'shell.dart';
-import 'trim_editor.dart';
+import 'audio_editor.dart';
 import 'widgets.dart';
 
 enum _MediaView { tracks, sources }
@@ -338,6 +338,7 @@ class _LeadingButton extends StatelessWidget {
             child: ArtworkTile(
               name: track.title,
               imageUrl: track.artworkUrl,
+              imagePath: track.artworkPath,
               size: 52,
               icon: Icons.music_note_outlined,
             ),
@@ -452,11 +453,11 @@ class _TrackMenu extends StatelessWidget {
                   services.player.stop();
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(
-                      builder: (_) => TrimEditorScreen(trackId: track.id),
+                      builder: (_) => AudioEditorScreen(trackId: track.id),
                     ),
                   );
                 },
-          child: const Text('Trim & split'),
+          child: const Text('Edit audio'),
         ),
         if (missing && track.originUrl != null)
           MenuItemButton(

@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingTreePick: MethodChannel.Result? = null
     private var pendingAudioPick: MethodChannel.Result? = null
+    private var pendingImagePick: MethodChannel.Result? = null
 
     /** Text shared into the app (ACTION_SEND), waiting for Dart to consume. */
     private var pendingSharedText: String? = null
@@ -210,6 +211,26 @@ class MainActivity : FlutterActivity() {
                     REQ_AUDIO
                 )
             }
+            "pickImageFile" -> {
+                if (pendingImagePick != null) {
+                    result.error("picker_busy", "The image picker is already open", null)
+                    return
+                }
+                pendingImagePick = result
+                try {
+                    startActivityForResult(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            type = "image/*"
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        },
+                        REQ_IMAGE
+                    )
+                } catch (e: Exception) {
+                    pendingImagePick = null
+                    throw e
+                }
+            }
             "copyDocumentToFile" -> runAsync(result) {
                 val src = Uri.parse(args["srcUri"] as String)
                 val dest = File(args["destPath"] as String)
@@ -245,11 +266,49 @@ class MainActivity : FlutterActivity() {
                 pendingSharedText = null
             }
             "transcodeToMp3" -> transcode(args, result)
+            "renderAudioProject" -> renderAudioProject(args, result)
             "cancelOp" -> { cancelFlags[args["opId"] as String]?.set(true); result.success(null) }
-            "playerPlay" -> { media.play(args["path"] as String); result.success(null) }
+            "playerPlay" -> {
+                media.play(
+                    path = args["path"] as String,
+                    startMs = (args["startMs"] as? Number)?.toInt() ?: 0,
+                    endMs = (args["endMs"] as? Number)?.toInt(),
+                    loop = args["loop"] as? Boolean ?: false,
+                )
+                result.success(null)
+            }
+            "playerPlayClipSequence" -> {
+                val clips = (args["clips"] as? List<*>)?.mapIndexed { index, raw ->
+                    val clip = raw as? Map<*, *>
+                        ?: throw IllegalArgumentException("Player clip $index is not a map")
+                    SourceClipRange(
+                        sourceStartMs = (clip["sourceStartMs"] as Number).toInt(),
+                        sourceEndMs = (clip["sourceEndMs"] as Number).toInt(),
+                    )
+                } ?: throw IllegalArgumentException("clips is required")
+                media.playClipSequence(
+                    sourcePath = args["path"] as String,
+                    playbackId = args["playbackId"] as String,
+                    clips = clips,
+                    startMs = (args["startMs"] as? Number)?.toInt() ?: 0,
+                    endMs = (args["endMs"] as? Number)?.toInt(),
+                    loop = args["loop"] as? Boolean ?: false,
+                )
+                result.success(null)
+            }
             "playerPause" -> { media.pause(); result.success(null) }
             "playerResume" -> { media.resume(); result.success(null) }
-            "playerSeek" -> { media.seek((args["positionMs"] as Number).toInt()); result.success(null) }
+            "playerSetLoop" -> {
+                media.setLoop(args["loop"] as? Boolean ?: false)
+                result.success(null)
+            }
+            "playerSeek" -> {
+                media.seek(
+                    (args["positionMs"] as Number).toInt(),
+                    (args["requestId"] as? Number)?.toInt() ?: 0,
+                )
+                result.success(null)
+            }
             "playerStop" -> { media.stopPlayer(); result.success(null) }
             "setBusy" -> {
                 DriveTunerService.start(this, args["title"] as String, args["text"] as String)
@@ -593,6 +652,52 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun renderAudioProject(args: Map<*, *>, result: MethodChannel.Result) {
+        val opId = args["opId"] as String
+        val clips = (args["clips"] as? List<*>)?.mapIndexed { index, value ->
+            value as? Map<*, *>
+                ?: throw IllegalArgumentException("Editor clip $index is not a map")
+        } ?: throw IllegalArgumentException("clips is required")
+        val cancelled = AtomicBoolean(false)
+        cancelFlags[opId] = cancelled
+        mainHandler.post { result.success(null) }
+        executor.execute {
+            try {
+                media.renderProject(
+                    clips = clips,
+                    destPath = args["destPath"] as String,
+                    bitrateKbps = (args["bitrateKbps"] as Number).toInt(),
+                    outputFormat = args["outputFormat"] as? String ?: "mp3",
+                    outputSampleRate = (args["outputSampleRate"] as? Number)?.toInt(),
+                    outputChannels = (args["outputChannels"] as? Number)?.toInt(),
+                    cancelled = cancelled,
+                ) { progress, stage ->
+                    emitProgress(opId, progress, done = false, stage = stage)
+                }
+                emitProgress(opId, 1.0, done = true, stage = "done")
+            } catch (e: Exception) {
+                if (cancelled.get() || e is InterruptedException) {
+                    Log.i(TAG, "Audio project render cancelled ($opId)")
+                } else {
+                    Log.e(
+                        TAG,
+                        "Audio project render failed ($opId, ${clips.size} clips)",
+                        e,
+                    )
+                }
+                emitProgress(
+                    opId,
+                    0.0,
+                    done = true,
+                    error = e.message ?: "Audio project render failed",
+                    stage = if (cancelled.get()) "cancelled" else "failed",
+                )
+            } finally {
+                cancelFlags.remove(opId)
+            }
+        }
+    }
+
     private fun emitProgress(
         opId: String,
         fraction: Double,
@@ -694,6 +799,27 @@ class MainActivity : FlutterActivity() {
                 }
                 result.success(docs)
             }
+            REQ_IMAGE -> {
+                val result = pendingImagePick ?: return
+                pendingImagePick = null
+                val uri = data?.data
+                if (resultCode != RESULT_OK || uri == null) {
+                    result.success(null)
+                    return
+                }
+                try {
+                    val doc = DocumentFile.fromSingleUri(this, uri)
+                    result.success(
+                        mapOf(
+                            "uri" to uri.toString(),
+                            "name" to (doc?.name ?: "artwork"),
+                            "size" to (doc?.length() ?: 0L),
+                        )
+                    )
+                } catch (e: Exception) {
+                    result.error("error", e.message ?: "Could not access the selected image", null)
+                }
+            }
             else -> super.onActivityResult(requestCode, resultCode, data)
         }
     }
@@ -707,5 +833,6 @@ class MainActivity : FlutterActivity() {
         private const val REQ_TREE = 9001
         private const val REQ_AUDIO = 9002
         private const val REQ_NOTIFY = 9003
+        private const val REQ_IMAGE = 9004
     }
 }

@@ -6,9 +6,9 @@
 
 > Fetch, forge, and flash your audio — no PC needed.
 
-DriveTuner turns an Android phone into a complete audio workstation and transfer hub for physical USB MP3 players. Download podcasts and audio, trim and tag them, and sync them straight onto a USB drive over OTG.
+DriveTuner turns an Android phone into a complete audio workstation and transfer hub for physical USB MP3 players. Download podcasts and audio, edit and tag them, and sync them straight onto a USB drive over OTG.
 
-Built with **Flutter** (Dart UI + logic) and a thin Kotlin platform layer for Android storage, media, and USB integration. Real MP3 encoding via a vendored **LAME 3.100** compiled with the NDK.
+Built with **Flutter** (Dart UI + edit logic) and a Kotlin/Java Android host for storage, media, rendering, and USB integration. MP3 encoding uses the pure-Java Jump3r/LAME port. The app contains no C, C++, JNI, NDK, or CMake audio path.
 
 ---
 
@@ -17,21 +17,24 @@ Built with **Flutter** (Dart UI + logic) and a thin Kotlin platform layer for An
 ### Library ("Forge")
 - Import audio from direct URLs, RSS feeds, Spotify podcast links, or local files.
 - Inline preview player (play / pause / seek) for every track.
-- **Waveform trim editor** — drag a range over the real waveform, snap to detected silences, and cut losslessly (MP3) or via transcode (other formats).
-- **Auto-split** long recordings at silence points (below −35 dBFS for ≥ 0.6 s), reviewed and toggled before cutting into "(Part n)" tracks.
-- **Tag editor** writing ID3v2.3 (UTF-16, Hebrew/RTL safe) plus an ID3v1.1 trailer for legacy players.
+- **Full non-destructive audio editor** with a real decoded waveform, overview/detail timeline, zoom, pan, playhead, range handles, precise time entry, markers, and selection looping.
+- Cut, copy, paste, crop, delete, duplicate, split, join, move, and generated-silence insertion, with bounded undo/redo history.
+- Per-range gain, fades, peak normalization, reverse, 0.5×–2× speed with optional pitch preservation, and mono/left/right channel processing.
+- Source-safe, versioned autosaved drafts: the original file is never overwritten by an edit or export.
+- MP3 (128/192/256/320 kbps) and PCM WAV export with progress/cancel support; completed renders are added as new Library tracks.
+- **Metadata editor** for title, artist, album, album artist, track/disc, genre, year, comment, and embedded ID3v2.3 artwork (UTF-16, Hebrew/RTL safe), plus ID3v1.1 compatibility fields.
 - Multi-select with bulk queue/delete, undo on delete, and recovery actions for missing files.
 
 ### Podcasts
 - Save favorite shows once — search by name (iTunes directory), or paste an RSS / Spotify show link (resolved generically via oEmbed + iTunes, no accounts needed).
 - Episode lists with dates, durations, sizes, new-episode badges, and one-tap downloads with live progress.
-- Downloaded episodes land in the Library ready to trim, tag, and sync.
+- Downloaded episodes land in the Library ready to edit, tag, and sync.
 
 ### Transfer
 - Connect a USB OTG drive via the system folder picker (Storage Access Framework); the grant persists across launches.
 - Capacity gauge, free-space preflight, safe eject with "safe to remove" confirmation.
 - Sync queue with per-file and overall progress, cancellation with partial-file cleanup, name-collision handling, and disconnect-tolerant error reporting.
-- Optional **on-the-fly transcoding** of FLAC / WAV / AAC / M4A to CBR MP3 (128/192/320 kbps) using MediaCodec decode → LAME encode.
+- Optional **on-the-fly transcoding** of FLAC / WAV / AAC / M4A to CBR MP3 (128/192/320 kbps) using MediaCodec decode → pure-Java LAME encode.
 
 ### Drive
 - Browse the USB drive: folders with breadcrumbs, sorting, per-file delete, storage stats, pull-to-refresh.
@@ -53,7 +56,8 @@ lib/
     ├── core/                 # formatting helpers
     ├── domain/               # models (Track, PodcastShow, UsbDriveInfo, …)
     ├── data/                 # atomic JSON persistence
-    ├── audio/                # pure-Dart MP3 frame parser/trimmer, ID3 r/w, silence detection
+    ├── audio/                # pure-Dart MP3 frame parser/trimmer and ID3 r/w
+    ├── editor/               # versioned project model, command engine, drafts, render recipe
     ├── net/                  # streaming downloader, RSS parser, podcast resolver
     ├── platform/             # gateway interfaces + method/event channel impl
     ├── controllers/          # ChangeNotifier state (library, podcasts, drive, transfer, …)
@@ -62,9 +66,10 @@ lib/
 
 android/app/src/main/
 ├── kotlin/…/MainActivity.kt  # channels: SAF, USB events, media, system
-├── kotlin/…/MediaEngine.kt   # MediaCodec decode, envelope, LAME transcode, preview player
-├── kotlin/…/DriveTunerService.kt  # dataSync foreground service
-└── cpp/                      # vendored LAME 3.100 + JNI bridge (NDK/CMake)
+├── java/…/PureJavaMp3Encoder.java # primitive PCM adapter for Jump3r/LAME
+├── kotlin/…/MediaEngine.kt   # MediaCodec decode, waveform, transcode, preview player
+├── kotlin/…/AudioProjectRenderer.kt # bounded PCM effects/composition, MP3/WAV output
+└── kotlin/…/DriveTunerService.kt  # dataSync foreground service
 ```
 
 - **Zero runtime pub dependencies** — dart:io/convert/async plus platform channels.
@@ -72,7 +77,7 @@ android/app/src/main/
 
 ## Getting started
 
-Requirements: Flutter 3.35+, Android SDK (API 26+ device), NDK + CMake (installed via SDK manager).
+Requirements: Flutter 3.35+ and the Android SDK (API 26+ device). No NDK or CMake installation is required.
 
 ```bash
 flutter pub get
@@ -102,7 +107,7 @@ flutter analyze      # static analysis (zero issues)
 flutter test         # unit + widget suites
 ```
 
-Coverage includes the MP3 parser/trimmer (synthesized frames), ID3 round-trips (incl. Hebrew UTF-16), silence detection, RSS parsing, the downloader against a local HTTP server (progress/cancel/errors), the sync engine (happy path, drive-full, disconnect, collisions, cancel), and widget flows for every tab.
+Coverage includes the editor project/command engine, draft persistence, renderer recipes, editor widget flows, streaming MP3 trimming, extended ID3 round-trips (including Hebrew UTF-16 and artwork), RSS parsing, the downloader against a local HTTP server, and the sync engine (happy path, drive-full, disconnect, collisions, cancel).
 
 ## Legal
 

@@ -96,6 +96,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 20),
+              const SectionLabel('Editor'),
+              Card(
+                child: SwitchListTile.adaptive(
+                  key: const Key('showAdvancedEditorToolsSwitch'),
+                  title: const Text(
+                    'Advanced editor tools',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    'Show clipboard, effects, markers, metadata, and clip arrangement tools',
+                    style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
+                  ),
+                  value: settings.showAdvancedEditorTools,
+                  onChanged: (value) => services.settings.update(
+                    settings.copyWith(showAdvancedEditorTools: value),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
               const SectionLabel('Transfer defaults'),
               Card(
                 child: Column(
