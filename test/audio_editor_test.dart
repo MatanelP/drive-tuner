@@ -150,6 +150,30 @@ void main() {
     expect(playerGateway.playCalls, hasLength(count));
   }
 
+  Future<Track> exportEditor(WidgetTester tester, {int? bitrateKbps}) async {
+    final expectedTracks = services.library.tracks.length + 1;
+    await tester.tap(find.byKey(const Key('audioEditorExportButton')));
+    await tester.pumpAndSettle();
+    if (bitrateKbps != null) {
+      await tester.tap(find.text('$bitrateKbps kbps'));
+      await tester.pump();
+    }
+    await tester.tap(find.byKey(const Key('audioEditorStartExportButton')));
+    await tester.pump();
+    for (
+      var i = 0;
+      i < 100 && services.library.tracks.length < expectedTracks;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    expect(services.library.tracks, hasLength(expectedTracks));
+    return services.library.tracks.first;
+  }
+
   Future<EditorProject> waitForDraft(
     WidgetTester tester,
     bool Function(EditorProject project) matches,
@@ -1154,6 +1178,112 @@ void main() {
     },
   );
 
+  testWidgets('matching effect preview is promoted without a second render', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
+    await pumpEditor(tester);
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 1);
+    await waitForPlayCount(tester, 1);
+    final preview = File(playerGateway.playCalls.single.path);
+    final previewBytes = (await tester.runAsync(preview.readAsBytes))!;
+
+    final exported = await exportEditor(tester);
+
+    expect(media.renderedProjects, hasLength(1));
+    expect(media.lastRenderBitrateKbps, 320);
+    expect(exported.status, TrackStatus.edited);
+    expect(exported.durationMs, 60000);
+    expect(exported.filePath, isNot(preview.path));
+    expect(await tester.runAsync(preview.readAsBytes), previewBytes);
+  });
+
+  testWidgets('changed export bitrate bypasses an incompatible preview', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
+    await pumpEditor(tester);
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 1);
+    await waitForPlayCount(tester, 1);
+
+    await exportEditor(tester, bitrateKbps: 192);
+
+    expect(media.renderedProjects, hasLength(2));
+    expect(media.lastRenderBitrateKbps, 192);
+  });
+
+  testWidgets('audio edit invalidates cached artifact before export', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
+    await pumpEditor(tester);
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 1);
+    await waitForPlayCount(tester, 1);
+
+    await setSelectionEnd(tester, '00:00:05.000');
+    await tapTool(tester, 'Crop');
+    final exported = await exportEditor(tester);
+
+    expect(media.renderedProjects, hasLength(2));
+    expect(media.renderedProjects.last.single['sourceEndMs'], 5000);
+    expect(exported.durationMs, 5000);
+  });
+
+  testWidgets('missing cached artifact falls back to a fresh export render', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
+    await pumpEditor(tester);
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 1);
+    await waitForPlayCount(tester, 1);
+    final preview = File(playerGateway.playCalls.single.path);
+    await services.player.stop();
+    await tester.runAsync(preview.delete);
+    await tester.pump();
+
+    await exportEditor(tester);
+
+    expect(media.renderedProjects, hasLength(2));
+    expect(services.library.tracks.first.status, TrackStatus.edited);
+  });
+
+  testWidgets('modified preview cache is replaced before playback', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
+    await pumpEditor(tester);
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 1);
+    await waitForPlayCount(tester, 1);
+    final preview = File(playerGateway.playCalls.single.path);
+    await services.player.stop();
+    await tester.runAsync(
+      () => preview.writeAsBytes(const [9, 8, 7], flush: true),
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+    await waitForRenderCount(tester, 2);
+    await waitForPlayCount(tester, 2);
+
+    expect(playerGateway.playCalls.last.path, preview.path);
+    expect(await tester.runAsync(preview.length), 1000);
+    expect(await tester.runAsync(preview.readAsBytes), List.filled(1000, 1));
+  });
+
   testWidgets('neutral structural edit stays native across selection changes', (
     tester,
   ) async {
@@ -1294,6 +1424,12 @@ void main() {
 
     expect(media.renderedProjects, hasLength(1));
     expect(playerGateway.playCalls.last.path, previewPath);
+
+    await setSelectionEnd(tester, '00:00:05.000');
+    final exported = await exportEditor(tester);
+    expect(media.renderedProjects, hasLength(1));
+    expect(exported.title, 'Retitled edit');
+    expect(exported.durationMs, 60000);
   });
 
   testWidgets('audio edit cancels stale render without losing next owner', (
@@ -1391,6 +1527,14 @@ void main() {
     expect(media.renderedProjects, hasLength(1));
     expect(
       tester
+          .widget<PopScope<Object?>>(
+            find.byKey(const Key('audioEditorPopScope')),
+          )
+          .canPop,
+      isFalse,
+    );
+    expect(
+      tester
           .widget<AbsorbPointer>(
             find.byKey(const Key('audioEditorInteractionBlocker')),
           )
@@ -1446,6 +1590,14 @@ void main() {
           )
           .absorbing,
       isFalse,
+    );
+    expect(
+      tester
+          .widget<PopScope<Object?>>(
+            find.byKey(const Key('audioEditorPopScope')),
+          )
+          .canPop,
+      isTrue,
     );
     expect(
       tester

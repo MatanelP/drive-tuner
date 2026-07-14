@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -21,6 +22,34 @@ import '../sync/sync_engine.dart';
 
 String newId() =>
     '${DateTime.now().microsecondsSinceEpoch}${identityHashCode(Object())}';
+
+const renderedAudioArtifactSchemaVersion = 1;
+const audioProjectRendererVersion = 'audio-project-render-v1';
+
+String audioProjectRecipeKey(List<Map<String, Object?>> clips) {
+  final canonical = <Map<String, Object?>>[
+    for (final clip in clips)
+      Map<String, Object?>.fromEntries(
+        (clip.entries.toList()..sort((a, b) => a.key.compareTo(b.key))),
+      ),
+  ];
+  return jsonEncode(canonical);
+}
+
+/// Returns the live identity of the protected editor source.
+///
+/// Track metadata alone is insufficient because a file can be replaced at the
+/// same path while an editor is open. Size plus filesystem modification/change
+/// times keep cache validation cheap without hashing a potentially huge MP3.
+Future<String?> audioSourceFingerprint(Track source) async {
+  final file = File(source.filePath);
+  final stat = await file.stat();
+  if (stat.type != FileSystemEntityType.file || stat.size <= 0) return null;
+  final normalizedPath = file.absolute.uri.normalizePath().toFilePath();
+  return '$normalizedPath|${stat.size}|'
+      '${stat.modified.microsecondsSinceEpoch}|'
+      '${stat.changed.microsecondsSinceEpoch}';
+}
 
 // ---------------------------------------------------------------------------
 
@@ -116,6 +145,42 @@ class SettingsController extends ChangeNotifier {
 
 // ---------------------------------------------------------------------------
 
+/// A finalized editor render that may be promoted into an export when its
+/// complete encoding profile matches the requested output exactly.
+class RenderedAudioArtifact {
+  const RenderedAudioArtifact({
+    required this.schemaVersion,
+    required this.rendererVersion,
+    required this.path,
+    required this.format,
+    required this.bitrateKbps,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.modifiedAtMicros,
+    required this.changedAtMicros,
+    required this.recipeKey,
+    required this.sourceFingerprint,
+    required this.completed,
+    this.sampleRate,
+    this.channels,
+  });
+
+  final int schemaVersion;
+  final String rendererVersion;
+  final String path;
+  final String format;
+  final int bitrateKbps;
+  final int durationMs;
+  final int sizeBytes;
+  final int modifiedAtMicros;
+  final int changedAtMicros;
+  final String recipeKey;
+  final String sourceFingerprint;
+  final bool completed;
+  final int? sampleRate;
+  final int? channels;
+}
+
 class LibraryController extends ChangeNotifier {
   LibraryController({
     required this.store,
@@ -139,6 +204,7 @@ class LibraryController extends ChangeNotifier {
 
   final List<Track> tracks = [];
   final Set<String> selectedIds = {};
+  final Set<String> _reservedExportPaths = {};
   List<Track> _pendingUndo = [];
   Timer? _undoTimer;
 
@@ -734,6 +800,7 @@ class LibraryController extends ChangeNotifier {
     int? outputChannels,
     bool writeId3v1 = true,
     String? outputBaseName,
+    RenderedAudioArtifact? renderedArtifact,
   }) async {
     final format = outputFormat.toLowerCase();
     if (format != 'mp3' && format != 'wav') {
@@ -757,32 +824,184 @@ class LibraryController extends ChangeNotifier {
         if (!cancel.isCompleted) cancel.complete();
       },
     );
-    final outPath = _availableExportPath(
+    final outPath = _reserveExportPath(
       format,
       outputBaseName?.replaceAll('{title}', tags.title.trim()),
     );
     final output = File(outPath);
+    File? stagedArtifact;
+
+    Future<void> deleteQuietly(File? file) async {
+      if (file == null) return;
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+
+    Future<void> copyArtifact(
+      File sourceFile,
+      File destinationFile,
+      int expectedBytes,
+    ) async {
+      RandomAccessFile? reader;
+      RandomAccessFile? writer;
+      try {
+        try {
+          reader = await sourceFile.open(mode: FileMode.read);
+        } catch (_) {
+          throw const _RenderedArtifactUnavailable();
+        }
+        // Opening the destination is deliberately outside the cache-failure
+        // fallback. Storage/permission errors must fail immediately instead
+        // of starting another long render.
+        writer = await destinationFile.open(mode: FileMode.write);
+        const blockSize = 1024 * 1024;
+        var copied = 0;
+        while (copied < expectedBytes) {
+          if (cancelled) throw const _EditCancelled();
+          final remaining = expectedBytes - copied;
+          late final List<int> bytes;
+          try {
+            bytes = await reader.read(
+              remaining < blockSize ? remaining : blockSize,
+            );
+          } catch (_) {
+            throw const _RenderedArtifactUnavailable();
+          }
+          if (bytes.isEmpty) throw const _RenderedArtifactUnavailable();
+          await writer.writeFrom(bytes);
+          copied += bytes.length;
+          activity.update(
+            task,
+            progress: 0.05 + (copied / expectedBytes) * 0.75,
+            detail: 'Reusing prepared audio',
+          );
+        }
+        await writer.flush();
+      } finally {
+        try {
+          await reader?.close();
+        } catch (_) {}
+        try {
+          await writer?.close();
+        } catch (_) {}
+      }
+    }
+
     try {
-      await media.renderAudioProject(
-        clips,
-        outPath,
-        bitrateKbps: bitrateKbps,
-        outputFormat: format,
-        outputSampleRate: outputSampleRate,
-        outputChannels: outputChannels,
-        cancelSignal: cancel.future,
-        onProgress: (fraction, stage) => activity.update(
-          task,
-          progress: fraction.clamp(0.0, 0.9),
-          detail: switch (stage) {
-            'decoding' => 'Decoding sources',
-            'processing' => 'Applying edits',
-            'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
-            'finalizing' => 'Finalizing file',
-            _ => 'Rendering timeline',
-          },
-        ),
-      );
+      var usedRenderedArtifact = false;
+      final liveSourceFingerprint = renderedArtifact == null
+          ? null
+          : await audioSourceFingerprint(source);
+      final artifactProfileMatches =
+          renderedArtifact != null &&
+          renderedArtifact.schemaVersion ==
+              renderedAudioArtifactSchemaVersion &&
+          renderedArtifact.rendererVersion == audioProjectRendererVersion &&
+          renderedArtifact.completed &&
+          renderedArtifact.format.toLowerCase() == format &&
+          renderedArtifact.bitrateKbps == bitrateKbps &&
+          renderedArtifact.sampleRate == outputSampleRate &&
+          renderedArtifact.channels == outputChannels &&
+          renderedArtifact.durationMs == durationMs &&
+          renderedArtifact.sizeBytes > 0 &&
+          renderedArtifact.modifiedAtMicros > 0 &&
+          renderedArtifact.changedAtMicros > 0 &&
+          renderedArtifact.recipeKey == audioProjectRecipeKey(clips) &&
+          renderedArtifact.sourceFingerprint == liveSourceFingerprint;
+      if (artifactProfileMatches) {
+        final artifact = renderedArtifact;
+        if (cancelled) throw const _EditCancelled();
+        final cached = File(artifact.path);
+        FileStat? beforeCopy;
+        try {
+          final stat = await cached.stat();
+          if (stat.type == FileSystemEntityType.file &&
+              stat.size == artifact.sizeBytes &&
+              stat.modified.microsecondsSinceEpoch ==
+                  artifact.modifiedAtMicros &&
+              stat.changed.microsecondsSinceEpoch == artifact.changedAtMicros) {
+            beforeCopy = stat;
+          }
+        } catch (_) {
+          // An unavailable or unreadable cache is a normal render fallback.
+        }
+        if (beforeCopy != null) {
+          activity.update(
+            task,
+            progress: 0.3,
+            detail: 'Reusing prepared audio',
+          );
+          stagedArtifact = File('$audioDir/.editor-render-${newId()}.$format');
+          var copied = false;
+          try {
+            await copyArtifact(cached, stagedArtifact, artifact.sizeBytes);
+            copied = true;
+          } on _RenderedArtifactUnavailable {
+            await deleteQuietly(stagedArtifact);
+            stagedArtifact = null;
+            if (cancelled) throw const _EditCancelled();
+            // Source read failures fall through to a fresh render.
+          }
+          if (cancelled) throw const _EditCancelled();
+          if (copied) {
+            FileStat? afterCopy;
+            try {
+              afterCopy = await cached.stat();
+            } catch (_) {
+              // A cache disappearing during copy is a normal fallback.
+            }
+            final sourceUnchanged =
+                afterCopy != null &&
+                afterCopy.type == FileSystemEntityType.file &&
+                afterCopy.size == beforeCopy.size &&
+                afterCopy.modified == beforeCopy.modified &&
+                afterCopy.changed == beforeCopy.changed &&
+                await audioSourceFingerprint(source) ==
+                    artifact.sourceFingerprint;
+            if (!sourceUnchanged) {
+              await deleteQuietly(stagedArtifact);
+              stagedArtifact = null;
+            } else {
+              final stagedStat = await stagedArtifact!.stat();
+              if (stagedStat.type != FileSystemEntityType.file ||
+                  stagedStat.size != artifact.sizeBytes) {
+                throw FileSystemException(
+                  'Rendered artifact staging failed',
+                  stagedArtifact.path,
+                );
+              }
+              // Rename is the atomic publication point. Destination failures
+              // are real export failures and must never trigger a re-render.
+              await stagedArtifact.rename(outPath);
+              usedRenderedArtifact = true;
+              stagedArtifact = null;
+            }
+          }
+        }
+      }
+      if (!usedRenderedArtifact) {
+        await media.renderAudioProject(
+          clips,
+          outPath,
+          bitrateKbps: bitrateKbps,
+          outputFormat: format,
+          outputSampleRate: outputSampleRate,
+          outputChannels: outputChannels,
+          cancelSignal: cancel.future,
+          onProgress: (fraction, stage) => activity.update(
+            task,
+            progress: fraction.clamp(0.0, 0.9),
+            detail: switch (stage) {
+              'decoding' => 'Decoding sources',
+              'processing' => 'Applying edits',
+              'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
+              'finalizing' => 'Finalizing file',
+              _ => 'Rendering timeline',
+            },
+          ),
+        );
+      }
       if (cancelled) throw const _EditCancelled();
       if (!await output.exists() || await output.length() <= 0) {
         throw Exception('The exported file is empty');
@@ -802,18 +1021,17 @@ class LibraryController extends ChangeNotifier {
         outputFormat: format,
         writeId3v1: writeId3v1,
       );
+      if (cancelled) throw const _EditCancelled();
       activity.finish(task);
       return (track: result, error: null);
     } on _EditCancelled {
-      try {
-        if (await output.exists()) await output.delete();
-      } catch (_) {}
+      await deleteQuietly(stagedArtifact);
+      await _rollbackAudioPartExport(const [], [outPath]);
       activity.finish(task, state: AppTaskState.cancelled);
       return (track: null, error: 'Export cancelled');
     } catch (error) {
-      try {
-        if (await output.exists()) await output.delete();
-      } catch (_) {}
+      await deleteQuietly(stagedArtifact);
+      await _rollbackAudioPartExport(const [], [outPath]);
       if (cancelled) {
         activity.finish(task, state: AppTaskState.cancelled);
         return (track: null, error: 'Export cancelled');
@@ -821,6 +1039,8 @@ class LibraryController extends ChangeNotifier {
       final message = 'Export failed: $error';
       activity.finish(task, state: AppTaskState.failed, error: message);
       return (track: null, error: message);
+    } finally {
+      _reservedExportPaths.remove(outPath);
     }
   }
 
@@ -874,6 +1094,7 @@ class LibraryController extends ChangeNotifier {
     );
     final stagedPaths = <String>[];
     final finalPaths = <String>[];
+    final reservedFinalPaths = <String>[];
     try {
       for (var index = 0; index < parts.length; index++) {
         final part = parts[index];
@@ -914,10 +1135,11 @@ class LibraryController extends ChangeNotifier {
       for (var index = 0; index < parts.length; index++) {
         if (cancelled) throw const _EditCancelled();
         final part = parts[index];
-        final finalPath = _availableExportPath(
+        final finalPath = _reserveExportPath(
           format,
           part.outputBaseName.replaceAll('{title}', part.tags.title.trim()),
         );
+        reservedFinalPaths.add(finalPath);
         await File(stagedPaths[index]).rename(finalPath);
         finalPaths.add(finalPath);
         activity.update(
@@ -935,6 +1157,7 @@ class LibraryController extends ChangeNotifier {
             writeId3v1: writeId3v1,
           ),
         );
+        if (cancelled) throw const _EditCancelled();
       }
       activity.finish(task);
       return (tracks: registered, error: null);
@@ -951,6 +1174,8 @@ class LibraryController extends ChangeNotifier {
       final message = 'Export failed: $error';
       activity.finish(task, state: AppTaskState.failed, error: message);
       return (tracks: const <Track>[], error: message);
+    } finally {
+      _reservedExportPaths.removeAll(reservedFinalPaths);
     }
   }
 
@@ -999,11 +1224,19 @@ class LibraryController extends ChangeNotifier {
     if (base.isEmpty) base = 'track';
     var candidate = '$audioDir/$base$suffix';
     var copy = 2;
-    while (File(candidate).existsSync()) {
+    while (File(candidate).existsSync() ||
+        _reservedExportPaths.contains(candidate) ||
+        tracks.any((track) => track.filePath == candidate)) {
       candidate = '$audioDir/$base ($copy)$suffix';
       copy++;
     }
     return candidate;
+  }
+
+  String _reserveExportPath(String format, String? requestedName) {
+    final path = _availableExportPath(format, requestedName);
+    _reservedExportPaths.add(path);
+    return path;
   }
 
   Future<Track> _registerExportedAudio({
@@ -1148,6 +1381,10 @@ class LibraryController extends ChangeNotifier {
 
 class _EditCancelled implements Exception {
   const _EditCancelled();
+}
+
+class _RenderedArtifactUnavailable implements Exception {
+  const _RenderedArtifactUnavailable();
 }
 
 // ---------------------------------------------------------------------------

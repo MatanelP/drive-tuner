@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:drive_tuner/src/audio/id3.dart';
+import 'package:drive_tuner/src/controllers/controllers.dart';
 import 'package:drive_tuner/src/domain/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -21,6 +22,34 @@ Uint8List _mp3Frames(int count) {
     out.add(frame);
   }
   return out.takeBytes();
+}
+
+Future<RenderedAudioArtifact> _artifactFor({
+  required Track source,
+  required File cache,
+  required List<Map<String, Object?>> clips,
+  required int durationMs,
+  int bitrateKbps = 320,
+}) async {
+  final stat = await cache.stat();
+  final sourceFingerprint = await audioSourceFingerprint(source);
+  if (sourceFingerprint == null) {
+    throw StateError('Test source is missing');
+  }
+  return RenderedAudioArtifact(
+    schemaVersion: renderedAudioArtifactSchemaVersion,
+    rendererVersion: audioProjectRendererVersion,
+    path: cache.path,
+    format: 'mp3',
+    bitrateKbps: bitrateKbps,
+    durationMs: durationMs,
+    sizeBytes: stat.size,
+    modifiedAtMicros: stat.modified.microsecondsSinceEpoch,
+    changedAtMicros: stat.changed.microsecondsSinceEpoch,
+    recipeKey: audioProjectRecipeKey(clips),
+    sourceFingerprint: sourceFingerprint,
+    completed: true,
+  );
 }
 
 void main() {
@@ -149,6 +178,306 @@ void main() {
     );
     expect(await sourceFile.exists(), isTrue);
     expect(services.activity.tasks.single.state, AppTaskState.done);
+  });
+
+  test('timeline export promotes an exact rendered artifact', () async {
+    final (services, directory, _, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    final media = services.media as FakeMedia;
+    final sourceFile = File('${directory.path}/audio/source.mp3');
+    await sourceFile.writeAsBytes(_mp3Frames(120));
+    final source = Track(
+      id: 'source',
+      filePath: sourceFile.path,
+      title: 'Original',
+      durationMs: 3000,
+      sizeBytes: await sourceFile.length(),
+    );
+    final cache = File('${directory.path}/cache/rendered.mp3');
+    await cache.parent.create(recursive: true);
+    await cache.writeAsBytes(_mp3Frames(120));
+    final cacheBytes = await cache.readAsBytes();
+    final clips = <Map<String, Object?>>[
+      {
+        'path': source.filePath,
+        'sourceStartMs': 0,
+        'sourceEndMs': 2000,
+        'gainDb': -2.0,
+      },
+    ];
+    final artifact = await _artifactFor(
+      source: source,
+      cache: cache,
+      clips: clips,
+      durationMs: 2000,
+    );
+
+    final result = await services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 2000,
+      tags: const TrackTags(title: 'Cached result'),
+      outputBaseName: 'cached result',
+      renderedArtifact: artifact,
+    );
+
+    expect(result.error, isNull);
+    expect(media.renderCallCount, 0);
+    expect(result.track?.filePath, endsWith('/cached result.mp3'));
+    expect(await cache.readAsBytes(), cacheBytes);
+    expect(
+      Directory(services.library.audioDir).listSync().whereType<File>().where(
+        (file) => file.path.contains('.editor-render-'),
+      ),
+      isEmpty,
+    );
+  });
+
+  test('live source or cache changes reject a rendered artifact', () async {
+    final (services, directory, _, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    final media = services.media as FakeMedia;
+    final sourceFile = File('${directory.path}/audio/source.mp3');
+    await sourceFile.writeAsBytes(_mp3Frames(100));
+    final source = Track(
+      id: 'source',
+      filePath: sourceFile.path,
+      title: 'Original',
+      durationMs: 2600,
+      sizeBytes: await sourceFile.length(),
+    );
+    final cache = File('${directory.path}/cache/rendered.mp3');
+    await cache.parent.create(recursive: true);
+    await cache.writeAsBytes(_mp3Frames(100));
+    final clips = <Map<String, Object?>>[
+      {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+    ];
+    final artifact = await _artifactFor(
+      source: source,
+      cache: cache,
+      clips: clips,
+      durationMs: 1500,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+    final replacement = await sourceFile.readAsBytes();
+    replacement[replacement.length - 1] ^= 0x7f;
+    await sourceFile.writeAsBytes(replacement, flush: true);
+
+    final sourceChanged = await services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'Source changed'),
+      outputBaseName: 'source changed',
+      renderedArtifact: artifact,
+    );
+
+    expect(sourceChanged.error, isNull);
+    expect(media.renderCallCount, 1);
+
+    final freshArtifact = await _artifactFor(
+      source: source,
+      cache: cache,
+      clips: clips,
+      durationMs: 1500,
+    );
+    await cache.writeAsBytes(const [1], flush: true);
+    final cacheChanged = await services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'Cache changed'),
+      outputBaseName: 'cache changed',
+      renderedArtifact: freshArtifact,
+    );
+
+    expect(cacheChanged.error, isNull);
+    expect(media.renderCallCount, 2);
+  });
+
+  test(
+    'cancelling artifact promotion keeps cache and removes staging',
+    () async {
+      final (services, directory, _, _) = await buildFakeServices();
+      addTearDown(() async {
+        services.drive.dispose();
+        services.player.dispose();
+        await directory.delete(recursive: true);
+      });
+      final media = services.media as FakeMedia;
+      final sourceFile = File('${directory.path}/audio/source.mp3');
+      await sourceFile.writeAsBytes(_mp3Frames(100));
+      final source = Track(
+        id: 'source',
+        filePath: sourceFile.path,
+        title: 'Original',
+        durationMs: 2600,
+        sizeBytes: await sourceFile.length(),
+      );
+      final cache = File('${directory.path}/cache/large-render.mp3');
+      await cache.parent.create(recursive: true);
+      final sink = await cache.open(mode: FileMode.write);
+      final block = Uint8List(1024 * 1024);
+      for (var index = 0; index < 12; index++) {
+        await sink.writeFrom(block);
+      }
+      await sink.close();
+      final clips = <Map<String, Object?>>[
+        {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+      ];
+      final artifact = await _artifactFor(
+        source: source,
+        cache: cache,
+        clips: clips,
+        durationMs: 1500,
+      );
+
+      final pending = services.library.exportAudioProject(
+        source,
+        clips: clips,
+        durationMs: 1500,
+        tags: const TrackTags(title: 'Cancelled cache'),
+        renderedArtifact: artifact,
+      );
+      for (
+        var index = 0;
+        index < 100 &&
+            services.activity.tasks.single.detail != 'Reusing prepared audio';
+        index++
+      ) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      services.activity.tasks.single.cancel!();
+      final result = await pending;
+
+      expect(result.error, 'Export cancelled');
+      expect(media.renderCallCount, 0);
+      expect(await cache.length(), 12 * 1024 * 1024);
+      expect(
+        Directory(services.library.audioDir).listSync().whereType<File>().where(
+          (file) => file.path.contains('.editor-render-'),
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  test('concurrent exports reserve distinct requested filenames', () async {
+    final (services, directory, _, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    final media = services.media as FakeMedia;
+    final renderBlocker = Completer<void>();
+    media.renderBlocker = renderBlocker;
+    final sourceFile = File('${directory.path}/audio/source.mp3');
+    await sourceFile.writeAsBytes(_mp3Frames(100));
+    final source = Track(
+      id: 'source',
+      filePath: sourceFile.path,
+      title: 'Original',
+      durationMs: 2600,
+      sizeBytes: await sourceFile.length(),
+    );
+    final clips = <Map<String, Object?>>[
+      {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+    ];
+
+    final first = services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'First'),
+      outputBaseName: 'same name',
+    );
+    while (media.renderCallCount < 1) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    final second = services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'Second'),
+      outputBaseName: 'same name',
+    );
+    while (media.renderCallCount < 2) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    renderBlocker.complete();
+
+    final results = await Future.wait([first, second]);
+
+    expect(results.every((result) => result.error == null), isTrue);
+    expect(
+      results.map((result) => result.track!.filePath).toSet(),
+      hasLength(2),
+    );
+    expect(results[0].track!.filePath, endsWith('same name.mp3'));
+    expect(results[1].track!.filePath, endsWith('same name (2).mp3'));
+  });
+
+  test('missing library files still reserve their registered paths', () async {
+    final (services, directory, _, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    final media = services.media as FakeMedia;
+    final sourceFile = File('${directory.path}/audio/source.mp3');
+    await sourceFile.writeAsBytes(_mp3Frames(100));
+    final source = Track(
+      id: 'source',
+      filePath: sourceFile.path,
+      title: 'Original',
+      durationMs: 2600,
+      sizeBytes: await sourceFile.length(),
+    );
+    final missing = Track(
+      id: 'missing',
+      filePath: '${services.library.audioDir}/same name.mp3',
+      title: 'Missing file record',
+      durationMs: 1500,
+    );
+    services.library.tracks.add(missing);
+    final clips = <Map<String, Object?>>[
+      {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+    ];
+    media.renderFailureAtCall = 1;
+
+    final failed = await services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'Failed'),
+      outputBaseName: 'same name',
+    );
+
+    expect(failed.error, isNotNull);
+    expect(services.library.tracks, contains(missing));
+
+    media.renderFailureAtCall = null;
+    final succeeded = await services.library.exportAudioProject(
+      source,
+      clips: clips,
+      durationMs: 1500,
+      tags: const TrackTags(title: 'Succeeded'),
+      outputBaseName: 'same name',
+    );
+
+    expect(succeeded.error, isNull);
+    expect(succeeded.track!.filePath, endsWith('same name (2).mp3'));
+    expect(services.library.tracks, contains(missing));
   });
 
   test('timeline export supports WAV and reports the chosen format', () async {

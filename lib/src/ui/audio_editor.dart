@@ -65,6 +65,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   String? _previewPath;
   Completer<void>? _previewCancel;
   int _previewDurationMs = 1;
+  RenderedAudioArtifact? _previewArtifact;
   double _previewProgress = 0;
   String? _previewStage;
   int? _activePlaybackRevision;
@@ -380,15 +381,25 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     final cachedPath = _previewPath;
     if (cachedRevision == _audioRevision && cachedPath != null) {
       final file = File(cachedPath);
-      final exists = await file.exists();
-      final length = exists ? await file.length() : 0;
+      final stat = await file.stat();
+      final length = stat.type == FileSystemEntityType.file ? stat.size : 0;
+      final artifact = _previewArtifact;
+      final liveSourceFingerprint = artifact == null
+          ? null
+          : await audioSourceFingerprint(source);
       final cacheStillCurrent =
           mounted &&
           _audioRevision == cachedRevision &&
           _previewRevision == cachedRevision &&
           _previewPath == cachedPath;
       if (!cacheStillCurrent) return null;
-      if (length > 0) {
+      if (length > 0 &&
+          artifact != null &&
+          artifact.path == cachedPath &&
+          artifact.sizeBytes == length &&
+          artifact.modifiedAtMicros == stat.modified.microsecondsSinceEpoch &&
+          artifact.changedAtMicros == stat.changed.microsecondsSinceEpoch &&
+          artifact.sourceFingerprint == liveSourceFingerprint) {
         return source.copyWith(
           filePath: file.path,
           durationMs: _previewDurationMs,
@@ -397,6 +408,8 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       }
       _previewPath = null;
       _previewRevision = null;
+      _previewArtifact = null;
+      if (length > 0) await _deletePreviewFile(cachedPath);
     }
 
     final revision = _audioRevision;
@@ -412,7 +425,13 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         '${_services!.transfer.cacheDir}/editor_preview_'
         '${safeId}_${_previewSessionId}_$revision.mp3';
     final previewClips = List<_TimelineClip>.of(_currentRecipe.clips);
+    final previewMaps = _renderMaps(
+      previewClips,
+      source.filePath,
+      compactLocalDomains: true,
+    );
     final previewDuration = math.max(1, _timelineDuration(previewClips));
+    final previewBitrateKbps = _currentRecipe.export.bitrateKbps;
     setState(() {
       _preparingPreview = true;
       _previewProgress = 0;
@@ -424,10 +443,15 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         await _deletePreviewFile(path);
         return null;
       }
+      final sourceFingerprintBefore = await audioSourceFingerprint(source);
+      if (sourceFingerprintBefore == null || requestIsStale()) {
+        await _deletePreviewFile(path);
+        return null;
+      }
       await _services!.media.renderAudioProject(
-        _renderMaps(previewClips, source.filePath, compactLocalDomains: true),
+        previewMaps,
         path,
-        bitrateKbps: 192,
+        bitrateKbps: previewBitrateKbps,
         outputFormat: 'mp3',
         onProgress: (fraction, stage) {
           if (requestIsStale()) return;
@@ -443,11 +467,15 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         return null;
       }
       final file = File(path);
-      final exists = await file.exists();
-      final length = exists ? await file.length() : 0;
+      final stat = await file.stat();
+      final length = stat.type == FileSystemEntityType.file ? stat.size : 0;
+      final sourceFingerprintAfter = await audioSourceFingerprint(source);
       if (requestIsStale()) {
         await _deletePreviewFile(path);
         return null;
+      }
+      if (sourceFingerprintAfter != sourceFingerprintBefore) {
+        throw Exception('The source audio changed while preparing preview');
       }
       if (length <= 0) {
         throw Exception('Preview renderer produced no audio');
@@ -456,6 +484,20 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       _previewPath = path;
       _previewRevision = revision;
       _previewDurationMs = previewDuration;
+      _previewArtifact = RenderedAudioArtifact(
+        schemaVersion: renderedAudioArtifactSchemaVersion,
+        rendererVersion: audioProjectRendererVersion,
+        path: path,
+        format: 'mp3',
+        bitrateKbps: previewBitrateKbps,
+        durationMs: previewDuration,
+        sizeBytes: length,
+        modifiedAtMicros: stat.modified.microsecondsSinceEpoch,
+        changedAtMicros: stat.changed.microsecondsSinceEpoch,
+        recipeKey: audioProjectRecipeKey(previewMaps),
+        sourceFingerprint: sourceFingerprintBefore,
+        completed: true,
+      );
       if (oldPath != null && oldPath != path) {
         unawaited(_deletePreviewFile(oldPath));
       }
@@ -524,6 +566,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     _previewPath = null;
     _previewRevision = null;
     _previewDurationMs = 1;
+    _previewArtifact = null;
     _activePlaybackRevision = null;
     _activePlaybackPath = null;
     _activeRangeStartMs = null;
@@ -1092,6 +1135,32 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     );
   }
 
+  RenderedAudioArtifact? _matchingPreviewArtifact(
+    _EditorRecipe recipe,
+    _ExportSettings settings,
+    List<Map<String, Object?>> canonicalClips,
+  ) {
+    final path = _previewPath;
+    final artifact = _previewArtifact;
+    if (path == null ||
+        artifact == null ||
+        settings.exportParts ||
+        settings.format != _ExportFormat.mp3 ||
+        _previewRevision != _audioRevision ||
+        _previewDurationMs != recipe.durationMs ||
+        artifact.path != path ||
+        !artifact.completed ||
+        artifact.schemaVersion != renderedAudioArtifactSchemaVersion ||
+        artifact.rendererVersion != audioProjectRendererVersion ||
+        artifact.durationMs != recipe.durationMs ||
+        artifact.format != settings.format.name ||
+        artifact.bitrateKbps != settings.bitrateKbps ||
+        artifact.recipeKey != audioProjectRecipeKey(canonicalClips)) {
+      return null;
+    }
+    return artifact;
+  }
+
   Future<void> _showExport() async {
     if (_workspaceBlocked || _preparingPreview) return;
     final settings = await showAppModalBottomSheet<_ExportSettings>(
@@ -1178,15 +1247,25 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
           );
         }
       } else {
+        final canonicalClips = _renderMaps(
+          recipe.clips,
+          _track!.filePath,
+          compactLocalDomains: true,
+        );
         final result = await _services!.library.exportAudioProject(
           _track!,
-          clips: [..._renderMaps(recipe.clips, _track!.filePath)],
+          clips: canonicalClips,
           durationMs: recipe.durationMs,
           tags: tags,
           bitrateKbps: settings.bitrateKbps,
           outputFormat: settings.format.name,
           writeId3v1: settings.legacyId3,
           outputBaseName: settings.fileName,
+          renderedArtifact: _matchingPreviewArtifact(
+            recipe,
+            settings,
+            canonicalClips,
+          ),
         );
         if (!mounted) return;
         if (result.error != null) {
@@ -1267,8 +1346,11 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     return ListenableBuilder(
       listenable: Listenable.merge([services.player, services.settings]),
       builder: (context, _) {
-        return PopScope(
-          canPop: true,
+        return PopScope<Object?>(
+          key: const Key('audioEditorPopScope'),
+          // Keep the preview cache alive until export has either promoted it
+          // or completed its safe render fallback.
+          canPop: !_exporting,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop && _isEditorAudioCurrent) {
               unawaited(services.player.stop());
@@ -2428,7 +2510,8 @@ class _TimelineClip {
       effects.fadeInMs > 0 ||
       effects.fadeOutMs > 0 ||
       effects.normalizeTargetDb != null ||
-      (effects.preservePitch && (effects.speed - 1).abs() >= 0.001);
+      effects.reverse ||
+      (effects.speed - 1).abs() >= 0.001;
 }
 
 List<_TimelineClip> _cloneTimelineForInsertion(List<_TimelineClip> clips) {
