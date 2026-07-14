@@ -55,10 +55,6 @@ jobs:
       - name: Test
         run: flutter test
 
-      - name: Test Android host
-        working-directory: android
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
-
       - name: Validate release signing secrets
         env:
           KEYSTORE: ${{ secrets.DRIVETUNER_RELEASE_KEYSTORE_BASE64 }}
@@ -85,6 +81,11 @@ jobs:
           DRIVETUNER_KEY_ALIAS: ${{ secrets.DRIVETUNER_RELEASE_KEY_ALIAS }}
           DRIVETUNER_KEY_PASSWORD: ${{ secrets.DRIVETUNER_RELEASE_KEY_PASSWORD }}
         run: flutter build apk --release --target-platform android-arm64
+
+      # flutter build materializes Flutter's ignored Gradle wrapper bootstrap.
+      - name: Test Android host
+        working-directory: android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Verify and package APK
         shell: bash
