@@ -216,7 +216,7 @@ class DriveEntry {
   final DateTime? lastModified;
 }
 
-enum AppTaskKind { download, sync, import, edit }
+enum AppTaskKind { download, sync, import, edit, update }
 
 enum AppTaskState { running, done, failed, cancelled }
 
@@ -250,8 +250,8 @@ enum ThemeModeSetting { system, light, dark }
 class AppSettings {
   const AppSettings({
     this.themeMode = ThemeModeSetting.system,
-    this.convertToMp3 = true,
-    this.bitrateKbps = 320,
+    this.convertToMp3 = false,
+    this.bitrateKbps = 192,
     this.showAdvancedEditorTools = false,
   });
 
@@ -284,8 +284,10 @@ class AppSettings {
     themeMode:
         ThemeModeSetting.values.asNameMap()[json['themeMode']] ??
         ThemeModeSetting.system,
-    convertToMp3: (json['convertToMp3'] as bool?) ?? true,
-    bitrateKbps: (json['bitrateKbps'] as num?)?.toInt() ?? 320,
+    // Legacy fields remain readable so existing settings files migrate
+    // without failure. Conversion is now an explicit per-sync choice.
+    convertToMp3: false,
+    bitrateKbps: 192,
     showAdvancedEditorTools:
         (json['showAdvancedEditorTools'] as bool?) ?? false,
   );

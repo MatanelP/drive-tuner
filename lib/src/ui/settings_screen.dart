@@ -6,7 +6,9 @@ import '../controllers/controllers.dart';
 import '../core/formats.dart';
 import '../domain/models.dart';
 import '../theme/theme.dart';
+import '../update/updater.dart';
 import 'widgets.dart';
+import 'update_sheet.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -47,7 +49,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final services = AppScope.of(context);
     final theme = Theme.of(context);
     return ListenableBuilder(
-      listenable: services.settings,
+      listenable: Listenable.merge([services.settings, services.updates]),
       builder: (context, _) {
         final settings = services.settings.settings;
         return Scaffold(
@@ -115,62 +117,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 20),
-              const SectionLabel('Transfer defaults'),
-              Card(
-                child: Column(
-                  children: [
-                    SwitchListTile(
-                      title: const Text(
-                        'Convert to MP3',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: Text(
-                        'Default for new syncs',
-                        style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
-                      ),
-                      value: settings.convertToMp3,
-                      onChanged: (on) => services.settings.update(
-                        settings.copyWith(convertToMp3: on),
-                      ),
-                    ),
-                    Divider(color: theme.hairline),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              'MP3 bitrate',
-                              style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                                color: theme.ink,
-                              ),
-                            ),
-                          ),
-                          SegmentedButton<int>(
-                            showSelectedIcon: false,
-                            segments: const [
-                              ButtonSegment(value: 128, label: Text('128')),
-                              ButtonSegment(value: 192, label: Text('192')),
-                              ButtonSegment(value: 320, label: Text('320')),
-                            ],
-                            selected: {settings.bitrateKbps},
-                            onSelectionChanged: (values) =>
-                                services.settings.update(
-                                  settings.copyWith(bitrateKbps: values.first),
-                                ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 20),
               const SectionLabel('Storage'),
               Card(
                 child: ListTile(
@@ -219,12 +165,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 20),
+              const SectionLabel('Updates'),
+              Card(
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: Icon(
+                        services.updates.updateAvailable
+                            ? Icons.system_update_alt
+                            : Icons.verified_outlined,
+                        color: services.updates.updateAvailable
+                            ? theme.accent
+                            : theme.inkMuted,
+                      ),
+                      title: Text(
+                        services.updates.updateAvailable
+                            ? 'DriveTuner ${services.updates.release!.version} available'
+                            : 'App updates',
+                        style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: Text(
+                        _updateSummary(services),
+                        style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
+                      ),
+                      trailing: services.updates.phase == UpdatePhase.checking
+                          ? const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.chevron_right),
+                      onTap: () => showUpdateSheet(context, services.updates),
+                    ),
+                    Divider(color: theme.hairline),
+                    Align(
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: TextButton.icon(
+                        key: const Key('checkForUpdatesButton'),
+                        onPressed:
+                            services.updates.phase == UpdatePhase.checking ||
+                                services.updates.phase ==
+                                    UpdatePhase.downloading
+                            ? null
+                            : () => services.updates.check(manual: true),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Check for updates'),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
               const SectionLabel('About'),
               Card(
                 child: Column(
                   children: [
-                    const ListTile(
-                      title: Text(
+                    ListTile(
+                      title: const Text(
                         'DriveTuner',
                         style: TextStyle(
                           fontSize: 15,
@@ -233,7 +233,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       subtitle: Text(
                         'Fetch, forge, and flash your audio — '
-                        'no PC needed. Version 2.0.0',
+                        'no PC needed. Version '
+                        '${services.updates.appInfo.versionName} '
+                        '(${services.updates.appInfo.versionCode})',
                       ),
                     ),
                     Divider(color: theme.hairline),
@@ -249,7 +251,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onTap: () => showLicensePage(
                         context: context,
                         applicationName: 'DriveTuner',
-                        applicationVersion: '2.0.0',
+                        applicationVersion:
+                            services.updates.appInfo.versionName,
                       ),
                     ),
                   ],
@@ -261,4 +264,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
       },
     );
   }
+}
+
+String _updateSummary(AppServices services) {
+  final updates = services.updates;
+  if (updates.error != null) return '${updates.error} Tap for details.';
+  if (updates.phase == UpdatePhase.downloading) {
+    return 'Downloading in Activity';
+  }
+  if (updates.phase == UpdatePhase.verified) return 'Downloaded and verified';
+  if (updates.updateAvailable) return 'Tap to review and install';
+  final checked = updates.lastCheckedAt;
+  if (checked != null) {
+    final local = checked.toLocal();
+    return 'Version ${updates.appInfo.versionName} · checked '
+        '${local.year}-${local.month.toString().padLeft(2, '0')}-'
+        '${local.day.toString().padLeft(2, '0')}';
+  }
+  return 'Version ${updates.appInfo.versionName} · stable GitHub releases';
 }

@@ -1594,7 +1594,10 @@ internal class AudioProjectRenderer(
     }
 
     private companion object {
-        val SUPPORTED_BITRATES = setOf(128, 192, 256, 320)
+        val SUPPORTED_BITRATES = setOf(
+            8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128,
+            144, 160, 192, 224, 256, 320,
+        )
         val SUPPORTED_SAMPLE_RATES = listOf(
             8_000,
             11_025,

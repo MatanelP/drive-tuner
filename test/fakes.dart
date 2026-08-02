@@ -8,6 +8,7 @@ import 'package:drive_tuner/src/editor/draft_store.dart';
 import 'package:drive_tuner/src/net/downloader.dart';
 import 'package:drive_tuner/src/net/podcast_resolver.dart';
 import 'package:drive_tuner/src/platform/gateways.dart';
+import 'package:drive_tuner/src/update/updater.dart';
 
 class FakeSaf implements SafGateway {
   UsbDriveInfo? drive;
@@ -364,6 +365,17 @@ class FakeShare implements ShareGateway {
 }
 
 class FakeSystem implements SystemGateway {
+  AppPackageInfo packageInfo = const AppPackageInfo(
+    versionName: '1.1.1',
+    versionCode: 3,
+  );
+  UpdateApkValidation apkValidation = const UpdateApkValidation(
+    valid: true,
+    message: 'Verified',
+  );
+  bool installPermission = true;
+  int installCalls = 0;
+  int permissionSettingsCalls = 0;
   @override
   Future<({String cacheDir, String filesDir})> appDirs() async =>
       (cacheDir: '/tmp', filesDir: '/tmp');
@@ -375,6 +387,25 @@ class FakeSystem implements SystemGateway {
   Future<void> notify(String title, String text, {bool success = true}) async {}
   @override
   Future<void> requestNotificationPermission() async {}
+  @override
+  Future<AppPackageInfo> appPackageInfo() async => packageInfo;
+  @override
+  Future<UpdateApkValidation> validateUpdateApk(
+    String path, {
+    required String expectedSha256,
+    required String expectedVersionName,
+  }) async => apkValidation;
+  @override
+  Future<bool> canRequestPackageInstalls() async => installPermission;
+  @override
+  Future<void> openInstallPermissionSettings() async {
+    permissionSettingsCalls++;
+  }
+
+  @override
+  Future<void> installUpdateApk(String path) async {
+    installCalls++;
+  }
 }
 
 /// A fully faked service graph rooted in a temp directory.
@@ -396,6 +427,13 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices({
   final activity = ActivityController(system);
   final settings = SettingsController(store);
   final editorDrafts = EditorDraftStore(store);
+  final updates = UpdateController(
+    store: store,
+    downloader: downloader,
+    activity: activity,
+    system: system,
+    cacheDir: dir.path,
+  );
   final library = LibraryController(
     store: store,
     saf: saf,
@@ -429,6 +467,7 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices({
   await library.load();
   await podcasts.load();
   await drive.init();
+  await updates.init();
   return (
     AppServices(
       settings: settings,
@@ -441,6 +480,7 @@ Future<(AppServices, Directory, FakeSaf, FakeUsb)> buildFakeServices({
       media: media,
       share: share,
       editorDrafts: editorDrafts,
+      updates: updates,
     ),
     dir,
     saf,

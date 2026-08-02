@@ -8,8 +8,15 @@ import '../theme/theme.dart';
 import 'shell.dart';
 import 'widgets.dart';
 
-class TransferScreen extends StatelessWidget {
+class TransferScreen extends StatefulWidget {
   const TransferScreen({super.key});
+
+  @override
+  State<TransferScreen> createState() => _TransferScreenState();
+}
+
+class _TransferScreenState extends State<TransferScreen> {
+  bool _convertNonMp3 = false;
 
   @override
   Widget build(BuildContext context) {
@@ -19,7 +26,6 @@ class TransferScreen extends StatelessWidget {
         services.drive,
         services.library,
         services.transfer,
-        services.settings,
       ]),
       builder: (context, _) {
         final transfer = services.transfer;
@@ -37,10 +43,18 @@ class TransferScreen extends StatelessWidget {
                 const SectionLabel('Queue'),
                 _QueueCard(),
                 const SizedBox(height: 20),
-                const SectionLabel('Options'),
-                _OptionsCard(),
-                const SizedBox(height: 20),
-                _StartButton(),
+                if (services.library.selectedTracks.any(
+                  (track) => !track.isMp3,
+                )) ...[
+                  const SectionLabel('Options'),
+                  _OptionsCard(
+                    convertNonMp3: _convertNonMp3,
+                    onChanged: (value) =>
+                        setState(() => _convertNonMp3 = value),
+                  ),
+                  const SizedBox(height: 20),
+                ],
+                _StartButton(convertNonMp3: _convertNonMp3),
               ] else ...[
                 const SectionLabel('Sync progress'),
                 _SyncRunCard(),
@@ -329,69 +343,37 @@ class _QueueCard extends StatelessWidget {
 }
 
 class _OptionsCard extends StatelessWidget {
-  const _OptionsCard();
+  const _OptionsCard({required this.convertNonMp3, required this.onChanged});
+
+  final bool convertNonMp3;
+  final ValueChanged<bool> onChanged;
 
   @override
   Widget build(BuildContext context) {
-    final services = AppScope.of(context);
     final theme = Theme.of(context);
-    final settings = services.settings.settings;
     return Card(
-      child: Column(
-        children: [
-          SwitchListTile(
-            title: const Text(
-              'Convert to MP3',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-            ),
-            subtitle: Text(
-              'Transcode FLAC, WAV, AAC and M4A files during transfer so any player can read them',
-              style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
-            ),
-            value: settings.convertToMp3,
-            onChanged: (on) =>
-                services.settings.update(settings.copyWith(convertToMp3: on)),
-          ),
-          if (settings.convertToMp3) ...[
-            Divider(color: theme.hairline),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'MP3 quality',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: theme.ink,
-                      ),
-                    ),
-                  ),
-                  SegmentedButton<int>(
-                    showSelectedIcon: false,
-                    segments: const [
-                      ButtonSegment(value: 128, label: Text('128')),
-                      ButtonSegment(value: 192, label: Text('192')),
-                      ButtonSegment(value: 320, label: Text('320')),
-                    ],
-                    selected: {settings.bitrateKbps},
-                    onSelectionChanged: (values) => services.settings.update(
-                      settings.copyWith(bitrateKbps: values.first),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
+      child: SwitchListTile(
+        title: const Text(
+          'Convert non-MP3 files',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        subtitle: Text(
+          convertNonMp3
+              ? 'Non-MP3 tracks will use automatic source-based quality'
+              : 'Keep their original format, or enable MP3 compatibility',
+          style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
+        ),
+        value: convertNonMp3,
+        onChanged: onChanged,
       ),
     );
   }
 }
 
 class _StartButton extends StatelessWidget {
-  const _StartButton();
+  const _StartButton({required this.convertNonMp3});
+
+  final bool convertNonMp3;
 
   @override
   Widget build(BuildContext context) {
@@ -402,7 +384,6 @@ class _StartButton extends StatelessWidget {
     final missingCount = services.library.selectedTracks
         .where((t) => t.status == TrackStatus.fileMissing)
         .length;
-    final settings = services.settings.settings;
 
     String? blocker;
     if (drive == null) {
@@ -422,10 +403,7 @@ class _StartButton extends StatelessWidget {
             onPressed: blocker != null
                 ? null
                 : () => services.transfer.start(
-                    SyncOptions(
-                      convertToMp3: settings.convertToMp3,
-                      bitrateKbps: settings.bitrateKbps,
-                    ),
+                    SyncOptions(convertToMp3: convertNonMp3, bitrateKbps: 192),
                   ),
             icon: const Icon(Icons.swap_horiz),
             label: Text(

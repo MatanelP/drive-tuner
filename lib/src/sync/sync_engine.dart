@@ -59,6 +59,36 @@ class SyncEngine {
   final _cancelCompleter = Completer<void>();
   final List<SyncItem> items = [];
 
+  static const _legalMp3Bitrates = <int>[
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    192,
+    224,
+    256,
+    320,
+  ];
+
+  Future<int> _automaticBitrate(Track track) async {
+    final metadata = await media.metadata(track.filePath);
+    final target = metadata.bitrateKbps > 0 ? metadata.bitrateKbps : 192;
+    return _legalMp3Bitrates.reduce(
+      (best, candidate) =>
+          (candidate - target).abs() < (best - target).abs() ? candidate : best,
+    );
+  }
+
   void cancel() {
     if (_cancelled) return;
     _cancelled = true;
@@ -161,10 +191,11 @@ class SyncEngine {
             ),
           );
         } else if (options.convertToMp3) {
+          final automaticBitrate = await _automaticBitrate(track);
           await media.transcodeToMp3(
             track.filePath,
             outPath,
-            bitrateKbps: options.bitrateKbps,
+            bitrateKbps: automaticBitrate,
             onProgress: (f) {
               item.progress = f * 0.5;
               onUpdate?.call();

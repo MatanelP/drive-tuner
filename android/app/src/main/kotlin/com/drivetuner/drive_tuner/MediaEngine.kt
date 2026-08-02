@@ -277,7 +277,8 @@ class MediaEngine(private val context: Context) {
                 "artist" to retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST),
                 "album" to retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM),
                 "durationMs" to (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L),
-                "mime" to retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+                "mime" to retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE),
+                "bitrate" to (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L),
             )
         } catch (e: Exception) {
             mapOf("durationMs" to 0L)
