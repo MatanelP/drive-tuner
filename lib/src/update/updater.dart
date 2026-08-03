@@ -89,6 +89,10 @@ class UpdateController extends ChangeNotifier {
       release != null &&
       compareVersions(release!.version, appInfo.versionName) > 0;
 
+  bool get isNewerThanLatestRelease =>
+      release != null &&
+      compareVersions(appInfo.versionName, release!.version) > 0;
+
   bool get shouldPrompt {
     if (!updateAvailable || phase == UpdatePhase.downloading) return false;
     if (deferredVersion != release!.version) return true;

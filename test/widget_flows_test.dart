@@ -556,7 +556,7 @@ void main() {
     await drainTimers(tester);
   });
 
-  testWidgets('settings switches theme mode', (tester) async {
+  testWidgets('settings keeps update check action in its tile', (tester) async {
     await init(tester);
     await pumpApp(tester);
     await tester.tap(find.byTooltip('Settings'));
@@ -565,5 +565,37 @@ void main() {
     await tester.tap(find.text('Dark'));
     await tester.pumpAndSettle();
     expect(services.settings.settings.themeMode, ThemeModeSetting.dark);
+
+    final updatesTile = find.byKey(const Key('appUpdatesTile'));
+    final checkButton = find.byKey(const Key('checkForUpdatesButton'));
+    await tester.scrollUntilVisible(
+      updatesTile,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Check for updates'), findsNothing);
+    expect(find.text('Check'), findsOneWidget);
+    expect(
+      tester.getRect(updatesTile).contains(tester.getRect(checkButton).center),
+      isTrue,
+    );
+
+    final aboutDescription = find.byKey(const Key('aboutDescription'));
+    final aboutVersion = find.byKey(const Key('aboutVersion'));
+    await tester.scrollUntilVisible(
+      aboutVersion,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Fetch, forge, and flash your audio — no PC needed.'),
+      findsOneWidget,
+    );
+    expect(
+      tester.getRect(aboutVersion).top,
+      greaterThan(tester.getRect(aboutDescription).bottom),
+    );
   });
 }

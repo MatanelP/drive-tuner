@@ -838,6 +838,7 @@ void main() {
     expect(loadButtonRect.top, greaterThanOrEqualTo(waveformRect.top));
     expect(loadButtonRect.bottom, lessThanOrEqualTo(waveformRect.bottom));
     expect(loadButtonRect.center.dy, lessThan(waveformRect.center.dy));
+    expect(loadButtonRect.height, lessThanOrEqualTo(40));
     expect(
       tester
           .widget<AbsorbPointer>(

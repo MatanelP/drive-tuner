@@ -1738,21 +1738,32 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       children: [
         detail,
         if (_envelope.isEmpty && !_waveformLoading)
-          Align(
-            alignment: Alignment.topCenter,
-            child: Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: FilledButton.tonalIcon(
-                key: const Key('audioEditorLoadWaveformButton'),
-                onPressed: _loadWaveform,
-                icon: Icon(
-                  _waveformFailed ? Icons.refresh : Icons.graphic_eq,
-                  size: 18,
-                ),
-                label: Text(
-                  _waveformFailed ? 'Retry waveform' : 'Show waveform',
+          PositionedDirectional(
+            top: 32,
+            end: 8,
+            child: OutlinedButton.icon(
+              key: const Key('audioEditorLoadWaveformButton'),
+              onPressed: _loadWaveform,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: theme.ink,
+                backgroundColor: theme.surface2.withValues(alpha: 0.94),
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+                side: BorderSide(color: theme.hairline),
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
+              icon: Icon(
+                _waveformFailed ? Icons.refresh : Icons.graphic_eq,
+                color: theme.accent,
+                size: 15,
+              ),
+              label: Text(_waveformFailed ? 'Retry waveform' : 'Show waveform'),
             ),
           ),
       ],

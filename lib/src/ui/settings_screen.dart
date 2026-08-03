@@ -167,55 +167,61 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 20),
               const SectionLabel('Updates'),
               Card(
-                child: Column(
-                  children: [
-                    ListTile(
-                      leading: Icon(
-                        services.updates.updateAvailable
-                            ? Icons.system_update_alt
-                            : Icons.verified_outlined,
-                        color: services.updates.updateAvailable
-                            ? theme.accent
-                            : theme.inkMuted,
-                      ),
-                      title: Text(
-                        services.updates.updateAvailable
-                            ? 'DriveTuner ${services.updates.release!.version} available'
-                            : 'App updates',
-                        style: const TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
+                child: ListTile(
+                  key: const Key('appUpdatesTile'),
+                  leading: Icon(
+                    services.updates.updateAvailable
+                        ? Icons.system_update_alt
+                        : Icons.verified_outlined,
+                    color: services.updates.updateAvailable
+                        ? theme.accent
+                        : theme.inkMuted,
+                  ),
+                  title: Text(
+                    services.updates.updateAvailable
+                        ? 'DriveTuner ${services.updates.release!.version} available'
+                        : 'App updates',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    _updateSummary(services),
+                    style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (services.updates.phase == UpdatePhase.checking)
+                        const SizedBox(
+                          width: 32,
+                          height: 32,
+                          child: Padding(
+                            padding: EdgeInsets.all(6),
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        )
+                      else
+                        TextButton.icon(
+                          key: const Key('checkForUpdatesButton'),
+                          onPressed:
+                              services.updates.phase == UpdatePhase.downloading
+                              ? null
+                              : () => services.updates.check(manual: true),
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(0, 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('Check'),
                         ),
-                      ),
-                      subtitle: Text(
-                        _updateSummary(services),
-                        style: TextStyle(fontSize: 12.5, color: theme.inkMuted),
-                      ),
-                      trailing: services.updates.phase == UpdatePhase.checking
-                          ? const SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.chevron_right),
-                      onTap: () => showUpdateSheet(context, services.updates),
-                    ),
-                    Divider(color: theme.hairline),
-                    Align(
-                      alignment: AlignmentDirectional.centerEnd,
-                      child: TextButton.icon(
-                        key: const Key('checkForUpdatesButton'),
-                        onPressed:
-                            services.updates.phase == UpdatePhase.checking ||
-                                services.updates.phase ==
-                                    UpdatePhase.downloading
-                            ? null
-                            : () => services.updates.check(manual: true),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Check for updates'),
-                      ),
-                    ),
-                  ],
+                      const Icon(Icons.chevron_right),
+                    ],
+                  ),
+                  onTap: () => showUpdateSheet(context, services.updates),
                 ),
               ),
               const SizedBox(height: 20),
@@ -224,6 +230,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 child: Column(
                   children: [
                     ListTile(
+                      isThreeLine: true,
                       title: const Text(
                         'DriveTuner',
                         style: TextStyle(
@@ -231,11 +238,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      subtitle: Text(
-                        'Fetch, forge, and flash your audio — '
-                        'no PC needed. Version '
-                        '${services.updates.appInfo.versionName} '
-                        '(${services.updates.appInfo.versionCode})',
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Fetch, forge, and flash your audio — no PC needed.',
+                            key: Key('aboutDescription'),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Version ${services.updates.appInfo.versionName} '
+                            '(${services.updates.appInfo.versionCode})',
+                            key: const Key('aboutVersion'),
+                            style: TextStyle(
+                              color: theme.inkMuted,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     Divider(color: theme.hairline),

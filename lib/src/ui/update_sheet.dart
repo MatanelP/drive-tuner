@@ -22,6 +22,7 @@ class _UpdateSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final release = updates.release;
+    final visibleRelease = updates.isNewerThanLatestRelease ? null : release;
     final theme = Theme.of(context);
     return ConstrainedBox(
       constraints: BoxConstraints(
@@ -41,7 +42,9 @@ class _UpdateSheet extends StatelessWidget {
                   child: Text(
                     release == null
                         ? 'DriveTuner updates'
-                        : 'DriveTuner ${release.version}',
+                        : updates.updateAvailable
+                        ? 'DriveTuner ${release.version}'
+                        : 'DriveTuner ${updates.appInfo.versionName}',
                     style: TextStyle(
                       color: theme.ink,
                       fontSize: 20,
@@ -56,24 +59,24 @@ class _UpdateSheet extends StatelessWidget {
               _statusText(updates),
               style: TextStyle(color: theme.inkMuted, height: 1.35),
             ),
-            if (release != null) ...[
+            if (visibleRelease != null) ...[
               const SizedBox(height: 14),
               Wrap(
                 spacing: 14,
                 runSpacing: 6,
                 children: [
                   Text(
-                    formatBytes(release.apkSize),
+                    formatBytes(visibleRelease.apkSize),
                     style: TextStyle(color: theme.inkMuted, fontSize: 12.5),
                   ),
-                  if (release.publishedAt != null)
+                  if (visibleRelease.publishedAt != null)
                     Text(
-                      _date(release.publishedAt!),
+                      _date(visibleRelease.publishedAt!),
                       style: TextStyle(color: theme.inkMuted, fontSize: 12.5),
                     ),
                 ],
               ),
-              if (release.notes.isNotEmpty) ...[
+              if (visibleRelease.notes.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 const Text(
                   'What changed',
@@ -91,7 +94,7 @@ class _UpdateSheet extends StatelessWidget {
                   ),
                   child: SingleChildScrollView(
                     child: SelectableText(
-                      release.notes,
+                      visibleRelease.notes,
                       style: TextStyle(color: theme.ink, height: 1.4),
                     ),
                   ),
@@ -180,7 +183,10 @@ String _statusText(UpdateController updates) => switch (updates.phase) {
   UpdatePhase.idle => 'Check GitHub Releases for a newer stable version.',
   UpdatePhase.checking => 'Checking the latest stable GitHub release…',
   UpdatePhase.upToDate =>
-    'Version ${updates.appInfo.versionName} is the latest stable release.',
+    updates.isNewerThanLatestRelease
+        ? 'This build is newer than the latest published release '
+              '(${updates.release!.version}).'
+        : 'Version ${updates.appInfo.versionName} is the latest stable release.',
   UpdatePhase.available =>
     'A newer stable version is available. Downloading starts only when you choose it.',
   UpdatePhase.downloading =>

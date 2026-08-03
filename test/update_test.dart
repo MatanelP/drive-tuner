@@ -4,6 +4,7 @@ import 'package:drive_tuner/src/controllers/controllers.dart';
 import 'package:drive_tuner/src/data/store.dart';
 import 'package:drive_tuner/src/domain/models.dart';
 import 'package:drive_tuner/src/net/downloader.dart';
+import 'package:drive_tuner/src/platform/gateways.dart';
 import 'package:drive_tuner/src/theme/theme.dart';
 import 'package:drive_tuner/src/ui/update_sheet.dart';
 import 'package:drive_tuner/src/update/updater.dart';
@@ -161,6 +162,52 @@ void main() {
       expect(updates.error, contains('not installed'));
     },
   );
+
+  testWidgets('update sheet explains builds ahead of GitHub', (tester) async {
+    final system = FakeSystem()
+      ..packageInfo = const AppPackageInfo(
+        versionName: '1.2.0',
+        versionCode: 4,
+      );
+    final updates = UpdateController(
+      store: _MemoryStore(),
+      downloader: _UpdateDownloader(_releaseJson('1.1.1')),
+      activity: ActivityController(system),
+      system: system,
+      cacheDir: '/tmp',
+    );
+    await tester.runAsync(() => updates.check(manual: true));
+
+    expect(updates.phase, UpdatePhase.upToDate);
+    expect(updates.isNewerThanLatestRelease, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(Brightness.light),
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: FilledButton(
+              onPressed: () => showUpdateSheet(context, updates),
+              child: const Text('Review update'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Review update'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('DriveTuner 1.2.0'), findsOneWidget);
+    expect(
+      find.text(
+        'This build is newer than the latest published release (1.1.1).',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('DriveTuner 1.1.1'), findsNothing);
+    expect(find.text('Background export and secure updates.'), findsNothing);
+    expect(find.text('Check again'), findsOneWidget);
+  });
 
   testWidgets('update sheet handles review, download, and permission UI', (
     tester,
