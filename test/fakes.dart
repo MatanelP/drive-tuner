@@ -132,6 +132,7 @@ class FakeSaf implements SafGateway {
 class FakeMedia implements MediaGateway {
   /// When set, [envelope] delegates here (lets tests hang or fail analysis).
   Future<List<double>> Function()? envelopeOverride;
+  int envelopeCallCount = 0;
   final List<List<Map<String, Object?>>> renderedProjects = [];
   int? lastRenderBitrateKbps;
   String? lastRenderOutputFormat;
@@ -150,9 +151,12 @@ class FakeMedia implements MediaGateway {
     int bucketMs, {
     void Function(double fraction)? onProgress,
     Future<void>? cancelSignal,
-  }) async => envelopeOverride != null
-      ? await envelopeOverride!()
-      : List.filled(100, -10.0);
+  }) async {
+    envelopeCallCount++;
+    return envelopeOverride != null
+        ? await envelopeOverride!()
+        : List.filled(100, -10.0);
+  }
 
   @override
   Future<void> transcodeToMp3(

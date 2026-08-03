@@ -234,6 +234,8 @@ void main() {
     expect(find.text('A careful edit'), findsOneWidget);
     expect(find.text('Original safe'), findsOneWidget);
     expect(find.byType(EditorWaveform), findsNWidgets(2));
+    expect(find.text('Show waveform'), findsOneWidget);
+    expect(media.envelopeCallCount, 0);
     expect(find.byKey(const Key('audioEditorPlayButton')), findsOneWidget);
     expect(
       tester
@@ -811,34 +813,21 @@ void main() {
     );
   });
 
-  testWidgets('blocks the editor while the source waveform is preparing', (
-    tester,
-  ) async {
+  testWidgets('waveform is opt-in and never blocks editing', (tester) async {
     final waveform = Completer<List<double>>();
     media.envelopeOverride = () => waveform.future;
     await pumpEditor(tester, settle: false);
     await tester.pump();
 
-    expect(find.byKey(const Key('audioEditorLoadingNotice')), findsOneWidget);
-    expect(find.text('Preparing audio…'), findsOneWidget);
+    expect(media.envelopeCallCount, 0);
     expect(
-      tester
-          .widget<AbsorbPointer>(
-            find.byKey(const Key('audioEditorInteractionBlocker')),
-          )
-          .absorbing,
-      isTrue,
+      find.byKey(const Key('audioEditorLoadWaveformButton')),
+      findsOneWidget,
     );
     expect(
-      tester
-          .widget<IconButton>(find.byKey(const Key('audioEditorExportButton')))
-          .onPressed,
-      isNull,
+      find.byKey(const Key('audioEditorWaveformOptionalLabel')),
+      findsOneWidget,
     );
-
-    waveform.complete(List<double>.filled(100, -12));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('audioEditorLoadingNotice')), findsNothing);
     expect(
       tester
           .widget<AbsorbPointer>(
@@ -852,6 +841,86 @@ void main() {
           .widget<IconButton>(find.byKey(const Key('audioEditorExportButton')))
           .onPressed,
       isNotNull,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorLoadWaveformButton')));
+    await tester.pump();
+    expect(media.envelopeCallCount, 1);
+    expect(
+      find.byKey(const Key('audioEditorCancelWaveformButton')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<AbsorbPointer>(
+            find.byKey(const Key('audioEditorInteractionBlocker')),
+          )
+          .absorbing,
+      isFalse,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorForwardButton')));
+    await tester.pump();
+    await tester.scrollUntilVisible(
+      find.text('Split'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
+    await tester.tap(find.text('Split'));
+    await tester.pump();
+    final draft = await waitForDraft(
+      tester,
+      (project) => project.clips.length == 2,
+    );
+    expect(draft.durationMs, 60000);
+
+    waveform.complete(List<double>.filled(100, -12));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isNotEmpty,
+    );
+  });
+
+  testWidgets('cached waveform also stays hidden until requested', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => services.editorDrafts.saveWaveform(
+        'editor-track',
+        fingerprint: '${sourceFile.path}|4000000|60000',
+        bucketMs: 20,
+        values: List<double>.filled(100, -9),
+      ),
+    );
+    await pumpEditor(tester);
+
+    expect(media.envelopeCallCount, 0);
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isEmpty,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorLoadWaveformButton')));
+    await tester.pump();
+
+    expect(media.envelopeCallCount, 0);
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isNotEmpty,
     );
   });
 

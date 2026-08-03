@@ -39,12 +39,14 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   AppServices? _services;
   Track? _track;
   bool _initialized = false;
+  bool _waveformRequested = false;
   bool _waveformLoading = false;
   bool _waveformFailed = false;
   double _waveformProgress = 0;
   List<double> _envelope = const [];
   List<double> _displayEnvelope = const [];
   Completer<void>? _analysisCancel;
+  int _waveformRequest = 0;
 
   double _viewportStartMs = 0;
   double _viewportEndMs = 1;
@@ -77,10 +79,9 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   int get _durationMs =>
       math.max(1, _recipe?.durationMs ?? _track?.durationMs ?? 1);
   _EditorRecipe get _currentRecipe => _recipe!;
-  // Export is a background activity. Only source analysis blocks editing;
-  // an active export disables another export submission but leaves the
-  // workspace and navigation available.
-  bool get _workspaceBlocked => _waveformLoading;
+  // Waveform analysis and export are background activities. Neither blocks
+  // timeline mutations, navigation, or the transport controls.
+  bool get _workspaceBlocked => false;
   String get _structuralPlaybackId =>
       'editor-project:${_track!.id}:$_audioRevision';
 
@@ -112,7 +113,6 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     final duration = math.max(1, _currentRecipe.durationMs).toDouble();
     _viewportEndMs = duration;
     _selectionEndMs = duration;
-    _loadWaveform();
   }
 
   @override
@@ -138,9 +138,16 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   }
 
   Future<void> _loadWaveform() async {
-    if (_preparingPreview || _exporting) return;
+    if (_waveformLoading || _envelope.isNotEmpty) return;
     final services = _services!;
     final track = _track!;
+    final request = ++_waveformRequest;
+    setState(() {
+      _waveformRequested = true;
+      _waveformLoading = true;
+      _waveformFailed = false;
+      _waveformProgress = 0;
+    });
     final bucketMs = track.durationMs > 60 * 60 * 1000 ? 50 : 20;
     final fingerprint =
         '${track.filePath}|${track.sizeBytes}|${track.durationMs}';
@@ -150,6 +157,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       bucketMs: bucketMs,
     );
     if (cached != null && cached.isNotEmpty) {
+      if (!mounted || request != _waveformRequest) return;
       setState(() {
         _envelope = cached;
         _displayEnvelope = _composeEnvelope(cached, _currentRecipe, track);
@@ -161,24 +169,19 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     }
     final cancel = Completer<void>();
     _analysisCancel = cancel;
-    setState(() {
-      _waveformLoading = true;
-      _waveformFailed = false;
-      _waveformProgress = 0;
-    });
     try {
       final values = await services.media.envelope(
         track.filePath,
         bucketMs,
         cancelSignal: cancel.future,
         onProgress: (value) {
-          if (!mounted) return;
+          if (!mounted || request != _waveformRequest) return;
           setState(() {
             _waveformProgress = value.clamp(0.0, 0.98).toDouble();
           });
         },
       );
-      if (!mounted) return;
+      if (!mounted || request != _waveformRequest) return;
       setState(() {
         _envelope = values;
         _displayEnvelope = _composeEnvelope(values, _currentRecipe, track);
@@ -197,12 +200,28 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         );
       }
     } catch (_) {
-      if (!mounted || cancel.isCompleted) return;
+      if (!mounted || cancel.isCompleted || request != _waveformRequest) {
+        return;
+      }
       setState(() {
         _waveformLoading = false;
         _waveformFailed = true;
       });
+    } finally {
+      if (request == _waveformRequest) _analysisCancel = null;
     }
+  }
+
+  void _cancelWaveform() {
+    final cancel = _analysisCancel;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    _waveformRequest++;
+    setState(() {
+      _waveformRequested = false;
+      _waveformLoading = false;
+      _waveformFailed = false;
+      _waveformProgress = 0;
+    });
   }
 
   bool get _isEditorAudioCurrent {
@@ -375,7 +394,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   }
 
   Future<Track?> _preparePlaybackTrack({required bool selectionOnly}) async {
-    if (_waveformLoading || _exporting) return null;
+    if (_exporting) return null;
     final source = _track!;
     if (_currentRecipe.isSourceEquivalent(source)) {
       _previewDurationMs = _durationMs;
@@ -1221,11 +1240,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         hasMarkers: _currentRecipe.markersMs.isNotEmpty,
       ),
     );
-    if (settings == null ||
-        !mounted ||
-        _exporting ||
-        _preparingPreview ||
-        _waveformLoading) {
+    if (settings == null || !mounted || _exporting || _preparingPreview) {
       return;
     }
     setState(() {
@@ -1435,16 +1450,6 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                       ),
                     ),
                   ),
-                  if (_waveformLoading)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: Center(
-                          child: _EditorLoadingNotice(
-                            progress: _waveformProgress,
-                          ),
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -1751,23 +1756,38 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                         ),
                       ),
                       if (_waveformLoading)
+                        TextButton(
+                          key: const Key('audioEditorCancelWaveformButton'),
+                          onPressed: _cancelWaveform,
+                          style: TextButton.styleFrom(
+                            minimumSize: Size.zero,
+                            padding: EdgeInsets.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          child: Text(
+                            _waveformProgress > 0
+                                ? 'Reading waveform ${(_waveformProgress * 100).round()}% · Cancel'
+                                : 'Reading waveform · Cancel',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        )
+                      else if (_waveformFailed)
                         Text(
-                          _waveformProgress > 0
-                              ? 'Reading audio ${(_waveformProgress * 100).round()}%'
-                              : 'Reading audio…',
+                          'Waveform unavailable',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: theme.danger, fontSize: 11),
+                        )
+                      else if (!_waveformRequested)
+                        Text(
+                          'Optional visual guide',
+                          key: const Key('audioEditorWaveformOptionalLabel'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(color: theme.inkMuted, fontSize: 11),
-                        )
-                      else if (_waveformFailed)
-                        InkWell(
-                          onTap: _loadWaveform,
-                          child: Text(
-                            'Waveform unavailable · retry',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: theme.accent, fontSize: 11),
-                          ),
                         ),
                     ],
                   ),
@@ -1814,6 +1834,20 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                 ),
               ],
             ),
+            if (_envelope.isEmpty && !_waveformLoading) ...[
+              const SizedBox(height: 8),
+              FilledButton.tonalIcon(
+                key: const Key('audioEditorLoadWaveformButton'),
+                onPressed: _loadWaveform,
+                icon: Icon(
+                  _waveformFailed ? Icons.refresh : Icons.graphic_eq,
+                  size: 18,
+                ),
+                label: Text(
+                  _waveformFailed ? 'Retry waveform' : 'Show waveform',
+                ),
+              ),
+            ],
             SizedBox(
               height: 54,
               child: EditorWaveform(
@@ -3186,68 +3220,6 @@ class _ToolButton extends StatelessWidget {
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                   ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _EditorLoadingNotice extends StatelessWidget {
-  const _EditorLoadingNotice({required this.progress});
-
-  final double progress;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final hasProgress = progress > 0;
-    final percent = (progress * 100).round().clamp(0, 100);
-    return Semantics(
-      key: const Key('audioEditorLoadingNotice'),
-      container: true,
-      liveRegion: true,
-      label: hasProgress
-          ? 'Preparing audio, $percent percent'
-          : 'Preparing audio',
-      child: Material(
-        color: theme.colorScheme.surface,
-        elevation: 6,
-        borderRadius: BorderRadius.circular(14),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 210, maxWidth: 280),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  width: 32,
-                  height: 32,
-                  child: CircularProgressIndicator(
-                    value: hasProgress ? progress.clamp(0.0, 1.0) : null,
-                    strokeWidth: 3,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'Preparing audio…',
-                  style: TextStyle(
-                    color: theme.ink,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  hasProgress
-                      ? 'Reading waveform · $percent%'
-                      : 'Reading the source waveform',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: theme.inkMuted, fontSize: 12.5),
                 ),
               ],
             ),
