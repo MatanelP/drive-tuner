@@ -109,9 +109,16 @@ bool isVbrHeaderFrame(Uint8List bytes, Mp3Frame frame) {
 }
 
 class Mp3Info {
-  const Mp3Info({required this.durationMs, required this.frameCount});
+  const Mp3Info({
+    required this.durationMs,
+    required this.frameCount,
+    this.averageBitrateKbps = 0,
+    this.isVbr = false,
+  });
   final int durationMs;
   final int frameCount;
+  final int averageBitrateKbps;
+  final bool isVbr;
 }
 
 /// A half-open source-time range used by [composeMp3File].
@@ -137,6 +144,8 @@ Mp3Info? inspectMp3(Uint8List bytes) {
   var offset = id3v2Size(bytes);
   var duration = 0.0;
   var frames = 0;
+  var audioBytes = 0;
+  final bitrates = <int>{};
   while (offset < bytes.length - 4) {
     final frame = parseFrameAt(bytes, offset);
     if (frame == null) {
@@ -145,12 +154,19 @@ Mp3Info? inspectMp3(Uint8List bytes) {
     }
     if (!(frames == 0 && isVbrHeaderFrame(bytes, frame))) {
       duration += frame.durationMs;
+      audioBytes += frame.sizeBytes;
+      bitrates.add(frame.bitrateKbps);
     }
     frames++;
     offset += frame.sizeBytes;
   }
   if (frames == 0) return null;
-  return Mp3Info(durationMs: duration.round(), frameCount: frames);
+  return Mp3Info(
+    durationMs: duration.round(),
+    frameCount: frames,
+    averageBitrateKbps: duration <= 0 ? 0 : (audioBytes * 8 / duration).round(),
+    isVbr: bitrates.length > 1,
+  );
 }
 
 /// Streams MP3 frame inspection from disk with a small rolling buffer.
@@ -183,6 +199,8 @@ Future<Mp3Info?> inspectMp3File(String path) async {
 
     var duration = 0.0;
     var frames = 0;
+    var audioBytes = 0;
+    final bitrates = <int>{};
     while (offset + 4 <= length) {
       final header = await at(offset, 4);
       if (header.length < 4) break;
@@ -212,12 +230,23 @@ Future<Mp3Info?> inspectMp3File(String path) async {
           ),
         );
       }
-      if (!skipVbr) duration += frame.durationMs;
+      if (!skipVbr) {
+        duration += frame.durationMs;
+        audioBytes += frame.sizeBytes;
+        bitrates.add(frame.bitrateKbps);
+      }
       frames++;
       offset += frame.sizeBytes;
     }
     if (frames == 0) return null;
-    return Mp3Info(durationMs: duration.round(), frameCount: frames);
+    return Mp3Info(
+      durationMs: duration.round(),
+      frameCount: frames,
+      averageBitrateKbps: duration <= 0
+          ? 0
+          : (audioBytes * 8 / duration).round(),
+      isVbr: bitrates.length > 1,
+    );
   } finally {
     await reader.close();
   }

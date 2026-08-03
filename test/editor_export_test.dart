@@ -29,7 +29,7 @@ Future<RenderedAudioArtifact> _artifactFor({
   required File cache,
   required List<Map<String, Object?>> clips,
   required int durationMs,
-  int bitrateKbps = 320,
+  int bitrateKbps = 128,
 }) async {
   final stat = await cache.stat();
   final sourceFingerprint = await audioSourceFingerprint(source);
@@ -180,6 +180,90 @@ void main() {
     expect(services.activity.tasks.single.state, AppTaskState.done);
   });
 
+  test('neutral MP3 timeline export copies frames without rendering', () async {
+    final (services, directory, _, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    final media = services.media as FakeMedia;
+    final sourceFile = File('${directory.path}/audio/source.mp3');
+    await sourceFile.writeAsBytes(_mp3Frames(240));
+    final sourceBytes = await sourceFile.readAsBytes();
+    final source = Track(
+      id: 'source',
+      filePath: sourceFile.path,
+      title: 'Original',
+      durationMs: 6200,
+      sizeBytes: sourceBytes.length,
+    );
+
+    final result = await services.library.exportAudioProject(
+      source,
+      clips: [
+        {'path': source.filePath, 'sourceStartMs': 1000, 'sourceEndMs': 3000},
+      ],
+      durationMs: 2000,
+      tags: const TrackTags(title: 'Original - edited'),
+      outputBaseName: 'Original - edited',
+    );
+
+    expect(result.error, isNull);
+    expect(media.renderCallCount, 0);
+    expect(result.track?.filePath, endsWith('/Original - edited.mp3'));
+    expect(await sourceFile.readAsBytes(), sourceBytes);
+    expect(services.activity.tasks.single.state, AppTaskState.done);
+  });
+
+  test(
+    'export names default away from and cannot duplicate the source',
+    () async {
+      final (services, directory, _, _) = await buildFakeServices();
+      addTearDown(() async {
+        services.drive.dispose();
+        services.player.dispose();
+        await directory.delete(recursive: true);
+      });
+      final sourceFile = File('${directory.path}/audio/Original file.mp3');
+      await sourceFile.writeAsBytes(_mp3Frames(80));
+      final source = Track(
+        id: 'source',
+        filePath: sourceFile.path,
+        title: 'Original title',
+        durationMs: 2000,
+      );
+
+      expect(
+        services.library.suggestExportBaseName(source, 'mp3'),
+        'Original title - edited',
+      );
+      expect(
+        services.library.validateExportBaseName(
+          source,
+          'Original title',
+          'mp3',
+        ),
+        contains('different from the original'),
+      );
+      expect(
+        services.library.validateExportBaseName(
+          source,
+          'Original file.mp3',
+          'mp3',
+        ),
+        contains('different from the original'),
+      );
+      await File(
+        '${services.library.audioDir}/Taken Name.MP3',
+      ).writeAsBytes([1]);
+      expect(
+        services.library.validateExportBaseName(source, 'taken name', 'mp3'),
+        contains('already exists'),
+      );
+    },
+  );
+
   test('timeline export promotes an exact rendered artifact', () async {
     final (services, directory, _, _) = await buildFakeServices();
     addTearDown(() async {
@@ -258,7 +342,12 @@ void main() {
     await cache.parent.create(recursive: true);
     await cache.writeAsBytes(_mp3Frames(100));
     final clips = <Map<String, Object?>>[
-      {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+      {
+        'path': source.filePath,
+        'sourceStartMs': 0,
+        'sourceEndMs': 1500,
+        'gainDb': -1.0,
+      },
     ];
     final artifact = await _artifactFor(
       source: source,
@@ -370,7 +459,7 @@ void main() {
     },
   );
 
-  test('concurrent exports reserve distinct requested filenames', () async {
+  test('concurrent exports reject a duplicate requested filename', () async {
     final (services, directory, _, _) = await buildFakeServices();
     addTearDown(() async {
       services.drive.dispose();
@@ -390,7 +479,12 @@ void main() {
       sizeBytes: await sourceFile.length(),
     );
     final clips = <Map<String, Object?>>[
-      {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
+      {
+        'path': source.filePath,
+        'sourceStartMs': 0,
+        'sourceEndMs': 1500,
+        'gainDb': -1.0,
+      },
     ];
 
     final first = services.library.exportAudioProject(
@@ -403,37 +497,29 @@ void main() {
     while (media.renderCallCount < 1) {
       await Future<void>.delayed(Duration.zero);
     }
-    final second = services.library.exportAudioProject(
+    final second = await services.library.exportAudioProject(
       source,
       clips: clips,
       durationMs: 1500,
       tags: const TrackTags(title: 'Second'),
       outputBaseName: 'same name',
     );
-    while (media.renderCallCount < 2) {
-      await Future<void>.delayed(Duration.zero);
-    }
     renderBlocker.complete();
+    final firstResult = await first;
 
-    final results = await Future.wait([first, second]);
-
-    expect(results.every((result) => result.error == null), isTrue);
-    expect(
-      results.map((result) => result.track!.filePath).toSet(),
-      hasLength(2),
-    );
-    expect(results[0].track!.filePath, endsWith('same name.mp3'));
-    expect(results[1].track!.filePath, endsWith('same name (2).mp3'));
+    expect(firstResult.error, isNull);
+    expect(second.track, isNull);
+    expect(second.error, contains('already exists'));
+    expect(firstResult.track!.filePath, endsWith('same name.mp3'));
   });
 
-  test('missing library files still reserve their registered paths', () async {
+  test('missing library records still block duplicate output names', () async {
     final (services, directory, _, _) = await buildFakeServices();
     addTearDown(() async {
       services.drive.dispose();
       services.player.dispose();
       await directory.delete(recursive: true);
     });
-    final media = services.media as FakeMedia;
     final sourceFile = File('${directory.path}/audio/source.mp3');
     await sourceFile.writeAsBytes(_mp3Frames(100));
     final source = Track(
@@ -453,8 +539,6 @@ void main() {
     final clips = <Map<String, Object?>>[
       {'path': source.filePath, 'sourceStartMs': 0, 'sourceEndMs': 1500},
     ];
-    media.renderFailureAtCall = 1;
-
     final failed = await services.library.exportAudioProject(
       source,
       clips: clips,
@@ -463,10 +547,9 @@ void main() {
       outputBaseName: 'same name',
     );
 
-    expect(failed.error, isNotNull);
+    expect(failed.error, contains('already exists'));
     expect(services.library.tracks, contains(missing));
 
-    media.renderFailureAtCall = null;
     final succeeded = await services.library.exportAudioProject(
       source,
       clips: clips,
@@ -475,8 +558,8 @@ void main() {
       outputBaseName: 'same name',
     );
 
-    expect(succeeded.error, isNull);
-    expect(succeeded.track!.filePath, endsWith('same name (2).mp3'));
+    expect(succeeded.error, contains('already exists'));
+    expect(succeeded.track, isNull);
     expect(services.library.tracks, contains(missing));
   });
 

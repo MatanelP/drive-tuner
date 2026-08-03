@@ -1,26 +1,31 @@
 package com.drivetuner.drive_tuner
 
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.PackageInstaller
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.system.Os
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.documentfile.provider.DocumentFile
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -324,7 +329,133 @@ class MainActivity : FlutterActivity() {
                 }
                 result.success(null)
             }
+            "appPackageInfo" -> {
+                val info = packageManager.getPackageInfo(packageName, 0)
+                result.success(
+                    mapOf(
+                        "versionName" to (info.versionName ?: "0.0.0"),
+                        "versionCode" to PackageInfoCompat.getLongVersionCode(info),
+                    )
+                )
+            }
+            "validateUpdateApk" -> runAsync(result) {
+                validateUpdateApk(
+                    args["path"] as String,
+                    args["expectedSha256"] as String,
+                    args["expectedVersionName"] as String,
+                )
+            }
+            "canRequestPackageInstalls" -> result.success(
+                packageManager.canRequestPackageInstalls()
+            )
+            "openInstallPermissionSettings" -> {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName"),
+                    )
+                )
+                result.success(null)
+            }
+            "installUpdateApk" -> installUpdateApk(args, result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun validateUpdateApk(
+        path: String,
+        expectedSha256: String,
+        expectedVersionName: String,
+    ): Map<String, Any> {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0) {
+            return mapOf("valid" to false, "message" to "The downloaded APK is missing")
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(COPY_BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        val actualSha = digest.digest().toHex()
+        if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+            return mapOf("valid" to false, "message" to "The update checksum does not match")
+        }
+        @Suppress("DEPRECATION")
+        val archive = packageManager.getPackageArchiveInfo(
+            file.absolutePath,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                PackageManager.GET_SIGNATURES
+            },
+        ) ?: return mapOf("valid" to false, "message" to "Android could not read the update package")
+        if (archive.packageName != packageName) {
+            return mapOf("valid" to false, "message" to "The update belongs to a different app")
+        }
+        if (archive.versionName != expectedVersionName) {
+            return mapOf("valid" to false, "message" to "The update version does not match its release")
+        }
+        val installed = packageManager.getPackageInfo(packageName, 0)
+        if (PackageInfoCompat.getLongVersionCode(archive) <= PackageInfoCompat.getLongVersionCode(installed)) {
+            return mapOf("valid" to false, "message" to "The update is not newer than this installation")
+        }
+        @Suppress("DEPRECATION")
+        val signer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archive.signingInfo?.apkContentsSigners?.singleOrNull()
+        } else {
+            archive.signatures?.singleOrNull()
+        }
+            ?: return mapOf("valid" to false, "message" to "The update signature is missing")
+        val signerSha = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).toHex()
+        if (!signerSha.equals(RELEASE_CERT_SHA256, ignoreCase = true)) {
+            return mapOf("valid" to false, "message" to "The update signature is not trusted")
+        }
+        return mapOf("valid" to true, "message" to "Update verified")
+    }
+
+    private fun installUpdateApk(args: Map<*, *>, result: MethodChannel.Result) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            result.error("permission_required", "Install permission is required", null)
+            return
+        }
+        val file = File(args["path"] as String)
+        executor.execute {
+            var sessionId: Int? = null
+            try {
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                    .apply {
+                        setAppPackageName(packageName)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                        }
+                    }
+                sessionId = packageManager.packageInstaller.createSession(params)
+                packageManager.packageInstaller.openSession(sessionId).use { session ->
+                    session.openWrite("DriveTuner.apk", 0, file.length()).use { output ->
+                        FileInputStream(file).use { input -> input.copyTo(output, COPY_BUFFER_SIZE) }
+                        session.fsync(output)
+                    }
+                    val callback = PendingIntent.getBroadcast(
+                        this,
+                        sessionId,
+                        Intent(this, UpdateInstallReceiver::class.java),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    )
+                    session.commit(callback.intentSender)
+                }
+                mainHandler.post { result.success(null) }
+            } catch (e: Exception) {
+                sessionId?.let { id ->
+                    try { packageManager.packageInstaller.abandonSession(id) } catch (_: Exception) {}
+                }
+                mainHandler.post {
+                    result.error("install_failed", e.message ?: "Could not start installer", null)
+                }
+            }
         }
     }
 
@@ -834,5 +965,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_AUDIO = 9002
         private const val REQ_NOTIFY = 9003
         private const val REQ_IMAGE = 9004
+        private const val RELEASE_CERT_SHA256 =
+            "348d31f5c48ab49ad7086fa324771ba1547ea6185862546699dc350cb565163c"
     }
 }

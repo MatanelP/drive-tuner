@@ -100,6 +100,11 @@ Install the APK asset from the [GitHub Releases](https://github.com/MatanelP/dri
 page. The automatically generated "Source code" ZIP and TAR files are not
 Android installation packages.
 
+DriveTuner also checks the latest stable release once per day. Updates are
+downloaded as cancellable background Activity tasks and are installed only
+after the APK checksum, package name, version, and release signing certificate
+have been verified and the user confirms Android's system installer.
+
 ## Testing
 
 ```bash

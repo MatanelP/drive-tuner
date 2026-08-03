@@ -19,6 +19,7 @@ import '../net/rss.dart';
 import '../net/youtube.dart';
 import '../platform/gateways.dart';
 import '../sync/sync_engine.dart';
+import '../update/updater.dart';
 
 String newId() =>
     '${DateTime.now().microsecondsSinceEpoch}${identityHashCode(Object())}';
@@ -226,6 +227,137 @@ class LibraryController extends ChangeNotifier {
 
   Future<void> _save() =>
       store.write('library', [for (final t in tracks) t.toJson()]);
+
+  static const _legalMp3Bitrates = <int>[
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    144,
+    160,
+    192,
+    224,
+    256,
+    320,
+  ];
+
+  Future<int> automaticMp3Bitrate(Track source) async {
+    if (!source.isMp3) return 192;
+    final info = await mp3.inspectMp3File(source.filePath);
+    final target = info?.averageBitrateKbps ?? 192;
+    return _legalMp3Bitrates.reduce(
+      (best, candidate) =>
+          (candidate - target).abs() < (best - target).abs() ? candidate : best,
+    );
+  }
+
+  String suggestExportBaseName(Track source, String format) {
+    final base = '${sanitizeFileName(source.title)} - edited';
+    var suggestion = base;
+    var copy = 2;
+    while (_exportNameCollision(source, suggestion, format)) {
+      suggestion = '$base ($copy)';
+      copy++;
+    }
+    return suggestion;
+  }
+
+  String? validateExportBaseName(
+    Track source,
+    String requestedName,
+    String format, {
+    Iterable<String> additionalNames = const [],
+  }) {
+    final clean = sanitizeFileName(requestedName);
+    if (requestedName.trim().isEmpty) return 'Enter an output file name';
+    final normalized = _normalizedExportName(clean, format);
+    final sourceNames = <String>{
+      _normalizedExportName(sanitizeFileName(source.title), format),
+      _normalizedExportName(
+        source.filePath.split(Platform.pathSeparator).last,
+        format,
+      ),
+    };
+    if (sourceNames.contains(normalized)) {
+      return 'Choose a name different from the original';
+    }
+    if (additionalNames
+        .map((name) => _normalizedExportName(name, format))
+        .contains(normalized)) {
+      return 'Each output needs a unique name';
+    }
+    if (_exportNameCollision(source, clean, format)) {
+      return 'An audio file with this name already exists';
+    }
+    return null;
+  }
+
+  String _normalizedExportName(String name, String format) {
+    var clean = sanitizeFileName(name).toLowerCase();
+    final suffix = '.${format.toLowerCase()}';
+    if (clean.endsWith(suffix)) {
+      clean = clean.substring(0, clean.length - suffix.length);
+    }
+    return '$clean$suffix';
+  }
+
+  bool _exportNameCollision(Track source, String name, String format) {
+    final normalized = _normalizedExportName(name, format);
+    final candidate = '$audioDir/$normalized';
+    final directory = Directory(audioDir);
+    final diskCollision =
+        directory.existsSync() &&
+        directory
+            .listSync(followLinks: false)
+            .whereType<File>()
+            .any(
+              (file) =>
+                  file.path.split(Platform.pathSeparator).last.toLowerCase() ==
+                  normalized,
+            );
+    return diskCollision ||
+        _reservedExportPaths.any(
+          (path) => path.toLowerCase() == candidate.toLowerCase(),
+        ) ||
+        tracks.any(
+          (track) =>
+              track.id != source.id &&
+              track.filePath.split(Platform.pathSeparator).last.toLowerCase() ==
+                  normalized,
+        );
+  }
+
+  bool canLosslesslyComposeMp3(Track source, List<Map<String, Object?>> clips) {
+    if (!source.isMp3 || clips.isEmpty) return false;
+    for (final clip in clips) {
+      if (clip['path'] != source.filePath || clip.containsKey('silenceMs')) {
+        return false;
+      }
+      num number(String key, num fallback) => clip[key] as num? ?? fallback;
+      if (number('gainDb', 0) != 0 ||
+          number('fadeInMs', 0) != 0 ||
+          number('fadeOutMs', 0) != 0 ||
+          number('speed', 1) != 1 ||
+          number('crossfadeMs', 0) != 0 ||
+          clip['reverse'] == true ||
+          clip['normalizeTargetDb'] != null ||
+          (clip['channelMode'] != null && clip['channelMode'] != 'source')) {
+        return false;
+      }
+      final start = (clip['sourceStartMs'] as num?)?.toInt() ?? -1;
+      final end = (clip['sourceEndMs'] as num?)?.toInt() ?? -1;
+      if (start < 0 || end <= start) return false;
+    }
+    return true;
+  }
 
   void select(String id) {
     selectedIds.add(id);
@@ -510,32 +642,6 @@ class LibraryController extends ChangeNotifier {
         }
       }
       if (youtubeFailure != null) throw youtubeFailure;
-      // YouTube audio arrives as m4a/webm; convert so the library holds a
-      // real MP3 ready for any player.
-      if (isYouTube && !path.endsWith('.mp3')) {
-        activity.update(task, detail: 'Converting to MP3…', progress: -1);
-        final mp3Path = '$audioDir/${newId()}.mp3';
-        try {
-          await media.transcodeToMp3(
-            path,
-            mp3Path,
-            bitrateKbps: 192,
-            onProgress: (fraction) {
-              final value = fraction.clamp(0.0, 1.0);
-              activity.update(
-                task,
-                progress: value,
-                detail: 'Converting to MP3 ${(value * 100).round()}%',
-              );
-            },
-          );
-          activity.update(task, progress: 1, detail: 'Converting to MP3 100%');
-          await File(path).delete();
-          path = mp3Path;
-        } catch (_) {
-          // Keep the original file; it can still be converted during sync.
-        }
-      }
       final meta = await _safeMetadata(path);
       final tags = await _safeTags(path);
       await _add(
@@ -812,6 +918,14 @@ class LibraryController extends ChangeNotifier {
     if (tags.title.trim().isEmpty) {
       return (track: null, error: 'A title is required');
     }
+    final requestedName = outputBaseName?.replaceAll(
+      '{title}',
+      tags.title.trim(),
+    );
+    if (requestedName != null) {
+      final nameError = validateExportBaseName(source, requestedName, format);
+      if (nameError != null) return (track: null, error: nameError);
+    }
 
     final cancel = Completer<void>();
     var cancelled = false;
@@ -824,10 +938,7 @@ class LibraryController extends ChangeNotifier {
         if (!cancel.isCompleted) cancel.complete();
       },
     );
-    final outPath = _reserveExportPath(
-      format,
-      outputBaseName?.replaceAll('{title}', tags.title.trim()),
-    );
+    final outPath = _reserveExportPath(format, requestedName);
     final output = File(outPath);
     File? stagedArtifact;
 
@@ -889,6 +1000,9 @@ class LibraryController extends ChangeNotifier {
     }
 
     try {
+      final effectiveBitrate = format == 'mp3'
+          ? await automaticMp3Bitrate(source)
+          : bitrateKbps;
       var usedRenderedArtifact = false;
       final liveSourceFingerprint = renderedArtifact == null
           ? null
@@ -900,7 +1014,7 @@ class LibraryController extends ChangeNotifier {
           renderedArtifact.rendererVersion == audioProjectRendererVersion &&
           renderedArtifact.completed &&
           renderedArtifact.format.toLowerCase() == format &&
-          renderedArtifact.bitrateKbps == bitrateKbps &&
+          renderedArtifact.bitrateKbps == effectiveBitrate &&
           renderedArtifact.sampleRate == outputSampleRate &&
           renderedArtifact.channels == outputChannels &&
           renderedArtifact.durationMs == durationMs &&
@@ -981,26 +1095,53 @@ class LibraryController extends ChangeNotifier {
         }
       }
       if (!usedRenderedArtifact) {
-        await media.renderAudioProject(
-          clips,
-          outPath,
-          bitrateKbps: bitrateKbps,
-          outputFormat: format,
-          outputSampleRate: outputSampleRate,
-          outputChannels: outputChannels,
-          cancelSignal: cancel.future,
-          onProgress: (fraction, stage) => activity.update(
-            task,
-            progress: fraction.clamp(0.0, 0.9),
-            detail: switch (stage) {
-              'decoding' => 'Decoding sources',
-              'processing' => 'Applying edits',
-              'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
-              'finalizing' => 'Finalizing file',
-              _ => 'Rendering timeline',
-            },
-          ),
-        );
+        var copiedLosslessly = false;
+        if (format == 'mp3' && canLosslesslyComposeMp3(source, clips)) {
+          final composed = await mp3.composeMp3File(
+            source.filePath,
+            outPath,
+            [
+              for (final clip in clips)
+                (
+                  startMs: (clip['sourceStartMs'] as num).toInt(),
+                  endMs: (clip['sourceEndMs'] as num).toInt(),
+                ),
+            ],
+            cancelSignal: cancel.future,
+            onProgress: (fraction) => activity.update(
+              task,
+              progress: fraction * 0.9,
+              detail: 'Copying original MP3 frames',
+            ),
+          );
+          if (cancelled) throw const _EditCancelled();
+          copiedLosslessly = composed != null;
+        }
+        if (!copiedLosslessly) {
+          await media.renderAudioProject(
+            clips,
+            outPath,
+            bitrateKbps: effectiveBitrate,
+            outputFormat: format,
+            outputSampleRate: outputSampleRate,
+            outputChannels: outputChannels,
+            cancelSignal: cancel.future,
+            onProgress: (fraction, stage) => activity.update(
+              task,
+              progress: fraction.clamp(0.0, 0.9),
+              detail: switch (stage) {
+                'decoding' => 'Decoding sources',
+                'processing' => 'Applying edits',
+                'encoding' =>
+                  format == 'wav'
+                      ? 'Writing WAV'
+                      : 'Encoding at source quality',
+                'finalizing' => 'Finalizing file',
+                _ => 'Rendering timeline',
+              },
+            ),
+          );
+        }
       }
       if (cancelled) throw const _EditCancelled();
       if (!await output.exists() || await output.length() <= 0) {
@@ -1023,6 +1164,14 @@ class LibraryController extends ChangeNotifier {
       );
       if (cancelled) throw const _EditCancelled();
       activity.finish(task);
+      unawaited(
+        system
+            .notify(
+              'Export complete',
+              '${result.title} was added to the library',
+            )
+            .catchError((_) {}),
+      );
       return (track: result, error: null);
     } on _EditCancelled {
       await deleteQuietly(stagedArtifact);
@@ -1038,6 +1187,11 @@ class LibraryController extends ChangeNotifier {
       }
       final message = 'Export failed: $error';
       activity.finish(task, state: AppTaskState.failed, error: message);
+      unawaited(
+        system
+            .notify('Export failed', message, success: false)
+            .catchError((_) {}),
+      );
       return (track: null, error: message);
     } finally {
       _reservedExportPaths.remove(outPath);
@@ -1080,6 +1234,25 @@ class LibraryController extends ChangeNotifier {
         error: 'Every part needs a title and at least 1 second of audio',
       );
     }
+    final requestedNames = <String>[];
+    for (final part in parts) {
+      final name = part.outputBaseName.replaceAll(
+        '{title}',
+        part.tags.title.trim(),
+      );
+      final error = validateExportBaseName(
+        source,
+        name,
+        format,
+        additionalNames: requestedNames,
+      );
+      if (error != null) return (tracks: const <Track>[], error: error);
+      requestedNames.add(name);
+    }
+
+    final reservedFinalPaths = <String>[
+      for (final name in requestedNames) _reserveExportPath(format, name),
+    ];
 
     final cancel = Completer<void>();
     var cancelled = false;
@@ -1094,36 +1267,63 @@ class LibraryController extends ChangeNotifier {
     );
     final stagedPaths = <String>[];
     final finalPaths = <String>[];
-    final reservedFinalPaths = <String>[];
     try {
+      final effectiveBitrate = format == 'mp3'
+          ? await automaticMp3Bitrate(source)
+          : bitrateKbps;
       for (var index = 0; index < parts.length; index++) {
         final part = parts[index];
         final stagePath =
             '$audioDir/.editor-part-${newId()}-${index + 1}.$format';
         stagedPaths.add(stagePath);
-        await media.renderAudioProject(
-          part.clips,
-          stagePath,
-          bitrateKbps: bitrateKbps,
-          outputFormat: format,
-          outputSampleRate: outputSampleRate,
-          outputChannels: outputChannels,
-          cancelSignal: cancel.future,
-          onProgress: (fraction, stage) => activity.update(
-            task,
-            progress:
-                ((index + fraction.clamp(0.0, 1.0)) / parts.length) * 0.85,
-            detail:
-                'Part ${index + 1} of ${parts.length} · '
-                '${switch (stage) {
-                  'decoding' => 'Decoding sources',
-                  'processing' => 'Applying edits',
-                  'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding MP3',
-                  'finalizing' => 'Finalizing file',
-                  _ => 'Rendering timeline',
-                }}',
-          ),
-        );
+        var copiedLosslessly = false;
+        if (format == 'mp3' && canLosslesslyComposeMp3(source, part.clips)) {
+          final composed = await mp3.composeMp3File(
+            source.filePath,
+            stagePath,
+            [
+              for (final clip in part.clips)
+                (
+                  startMs: (clip['sourceStartMs'] as num).toInt(),
+                  endMs: (clip['sourceEndMs'] as num).toInt(),
+                ),
+            ],
+            cancelSignal: cancel.future,
+            onProgress: (fraction) => activity.update(
+              task,
+              progress: ((index + fraction) / parts.length) * 0.85,
+              detail:
+                  'Part ${index + 1} of ${parts.length} · Copying MP3 frames',
+            ),
+          );
+          if (cancelled) throw const _EditCancelled();
+          copiedLosslessly = composed != null;
+        }
+        if (!copiedLosslessly) {
+          await media.renderAudioProject(
+            part.clips,
+            stagePath,
+            bitrateKbps: effectiveBitrate,
+            outputFormat: format,
+            outputSampleRate: outputSampleRate,
+            outputChannels: outputChannels,
+            cancelSignal: cancel.future,
+            onProgress: (fraction, stage) => activity.update(
+              task,
+              progress:
+                  ((index + fraction.clamp(0.0, 1.0)) / parts.length) * 0.85,
+              detail:
+                  'Part ${index + 1} of ${parts.length} · '
+                  '${switch (stage) {
+                    'decoding' => 'Decoding sources',
+                    'processing' => 'Applying edits',
+                    'encoding' => format == 'wav' ? 'Writing WAV' : 'Encoding at source quality',
+                    'finalizing' => 'Finalizing file',
+                    _ => 'Rendering timeline',
+                  }}',
+            ),
+          );
+        }
         if (cancelled) throw const _EditCancelled();
         final staged = File(stagePath);
         if (!await staged.exists() || await staged.length() <= 0) {
@@ -1135,11 +1335,7 @@ class LibraryController extends ChangeNotifier {
       for (var index = 0; index < parts.length; index++) {
         if (cancelled) throw const _EditCancelled();
         final part = parts[index];
-        final finalPath = _reserveExportPath(
-          format,
-          part.outputBaseName.replaceAll('{title}', part.tags.title.trim()),
-        );
-        reservedFinalPaths.add(finalPath);
+        final finalPath = reservedFinalPaths[index];
         await File(stagedPaths[index]).rename(finalPath);
         finalPaths.add(finalPath);
         activity.update(
@@ -1160,6 +1356,14 @@ class LibraryController extends ChangeNotifier {
         if (cancelled) throw const _EditCancelled();
       }
       activity.finish(task);
+      unawaited(
+        system
+            .notify(
+              'Export complete',
+              '${registered.length} audio parts were added to the library',
+            )
+            .catchError((_) {}),
+      );
       return (tracks: registered, error: null);
     } on _EditCancelled {
       await _rollbackAudioPartExport(stagedPaths, finalPaths);
@@ -2284,6 +2488,7 @@ class AppServices {
     required this.media,
     required this.share,
     required this.editorDrafts,
+    required this.updates,
   });
 
   final SettingsController settings;
@@ -2296,6 +2501,7 @@ class AppServices {
   final MediaGateway media;
   final ShareGateway share;
   final EditorDraftStore editorDrafts;
+  final UpdateController updates;
 
   Future<void> importLinkFromText(
     String input, {
@@ -2338,6 +2544,13 @@ class AppServices {
     final activity = ActivityController(gateways);
     final settings = SettingsController(store);
     final editorDrafts = EditorDraftStore(store);
+    final updates = UpdateController(
+      store: store,
+      downloader: downloader,
+      activity: activity,
+      system: gateways,
+      cacheDir: dirs.cacheDir,
+    );
     final library = LibraryController(
       store: store,
       saf: gateways,
@@ -2369,7 +2582,12 @@ class AppServices {
       cacheDir: dirs.cacheDir,
     );
 
-    await Future.wait([settings.load(), library.load(), editorDrafts.load()]);
+    await Future.wait([
+      settings.load(),
+      library.load(),
+      editorDrafts.load(),
+      updates.init(),
+    ]);
     await editorDrafts.retainTrackIds({
       for (final track in library.tracks) track.id,
     });
@@ -2388,6 +2606,7 @@ class AppServices {
       media: gateways,
       share: gateways,
       editorDrafts: editorDrafts,
+      updates: updates,
     );
   }
 }

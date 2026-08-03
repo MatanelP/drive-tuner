@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../audio/id3.dart' as id3;
+import '../audio/mp3.dart' as mp3;
 import '../controllers/controllers.dart';
 import '../core/formats.dart';
 import '../domain/models.dart';
@@ -38,12 +39,14 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   AppServices? _services;
   Track? _track;
   bool _initialized = false;
+  bool _waveformRequested = false;
   bool _waveformLoading = false;
   bool _waveformFailed = false;
   double _waveformProgress = 0;
   List<double> _envelope = const [];
   List<double> _displayEnvelope = const [];
   Completer<void>? _analysisCancel;
+  int _waveformRequest = 0;
 
   double _viewportStartMs = 0;
   double _viewportEndMs = 1;
@@ -76,7 +79,9 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   int get _durationMs =>
       math.max(1, _recipe?.durationMs ?? _track?.durationMs ?? 1);
   _EditorRecipe get _currentRecipe => _recipe!;
-  bool get _workspaceBlocked => _waveformLoading || _exporting;
+  // Waveform analysis and export are background activities. Neither blocks
+  // timeline mutations, navigation, or the transport controls.
+  bool get _workspaceBlocked => false;
   String get _structuralPlaybackId =>
       'editor-project:${_track!.id}:$_audioRevision';
 
@@ -108,7 +113,6 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     final duration = math.max(1, _currentRecipe.durationMs).toDouble();
     _viewportEndMs = duration;
     _selectionEndMs = duration;
-    _loadWaveform();
   }
 
   @override
@@ -134,9 +138,16 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   }
 
   Future<void> _loadWaveform() async {
-    if (_preparingPreview || _exporting) return;
+    if (_waveformLoading || _envelope.isNotEmpty) return;
     final services = _services!;
     final track = _track!;
+    final request = ++_waveformRequest;
+    setState(() {
+      _waveformRequested = true;
+      _waveformLoading = true;
+      _waveformFailed = false;
+      _waveformProgress = 0;
+    });
     final bucketMs = track.durationMs > 60 * 60 * 1000 ? 50 : 20;
     final fingerprint =
         '${track.filePath}|${track.sizeBytes}|${track.durationMs}';
@@ -146,6 +157,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       bucketMs: bucketMs,
     );
     if (cached != null && cached.isNotEmpty) {
+      if (!mounted || request != _waveformRequest) return;
       setState(() {
         _envelope = cached;
         _displayEnvelope = _composeEnvelope(cached, _currentRecipe, track);
@@ -157,24 +169,19 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     }
     final cancel = Completer<void>();
     _analysisCancel = cancel;
-    setState(() {
-      _waveformLoading = true;
-      _waveformFailed = false;
-      _waveformProgress = 0;
-    });
     try {
       final values = await services.media.envelope(
         track.filePath,
         bucketMs,
         cancelSignal: cancel.future,
         onProgress: (value) {
-          if (!mounted) return;
+          if (!mounted || request != _waveformRequest) return;
           setState(() {
             _waveformProgress = value.clamp(0.0, 0.98).toDouble();
           });
         },
       );
-      if (!mounted) return;
+      if (!mounted || request != _waveformRequest) return;
       setState(() {
         _envelope = values;
         _displayEnvelope = _composeEnvelope(values, _currentRecipe, track);
@@ -193,12 +200,28 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         );
       }
     } catch (_) {
-      if (!mounted || cancel.isCompleted) return;
+      if (!mounted || cancel.isCompleted || request != _waveformRequest) {
+        return;
+      }
       setState(() {
         _waveformLoading = false;
         _waveformFailed = true;
       });
+    } finally {
+      if (request == _waveformRequest) _analysisCancel = null;
     }
+  }
+
+  void _cancelWaveform() {
+    final cancel = _analysisCancel;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    _waveformRequest++;
+    setState(() {
+      _waveformRequested = false;
+      _waveformLoading = false;
+      _waveformFailed = false;
+      _waveformProgress = 0;
+    });
   }
 
   bool get _isEditorAudioCurrent {
@@ -371,7 +394,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
   }
 
   Future<Track?> _preparePlaybackTrack({required bool selectionOnly}) async {
-    if (_waveformLoading || _exporting) return null;
+    if (_exporting) return null;
     final source = _track!;
     if (_currentRecipe.isSourceEquivalent(source)) {
       _previewDurationMs = _durationMs;
@@ -431,7 +454,10 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       compactLocalDomains: true,
     );
     final previewDuration = math.max(1, _timelineDuration(previewClips));
-    final previewBitrateKbps = _currentRecipe.export.bitrateKbps;
+    final previewBitrateKbps = await _services!.library.automaticMp3Bitrate(
+      source,
+    );
+    if (requestIsStale()) return null;
     setState(() {
       _preparingPreview = true;
       _previewProgress = 0;
@@ -448,20 +474,45 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         await _deletePreviewFile(path);
         return null;
       }
-      await _services!.media.renderAudioProject(
-        previewMaps,
-        path,
-        bitrateKbps: previewBitrateKbps,
-        outputFormat: 'mp3',
-        onProgress: (fraction, stage) {
-          if (requestIsStale()) return;
-          setState(() {
-            _previewProgress = fraction.clamp(0.0, 1.0).toDouble();
-            _previewStage = _previewStageLabel(stage);
-          });
-        },
-        cancelSignal: cancel.future,
-      );
+      var preparedLosslessly = false;
+      if (_services!.library.canLosslesslyComposeMp3(source, previewMaps)) {
+        final composed = await mp3.composeMp3File(
+          source.filePath,
+          path,
+          [
+            for (final clip in previewMaps)
+              (
+                startMs: (clip['sourceStartMs'] as num).toInt(),
+                endMs: (clip['sourceEndMs'] as num).toInt(),
+              ),
+          ],
+          cancelSignal: cancel.future,
+          onProgress: (fraction) {
+            if (requestIsStale()) return;
+            setState(() {
+              _previewProgress = fraction;
+              _previewStage = 'Copying original MP3 frames';
+            });
+          },
+        );
+        preparedLosslessly = composed != null;
+      }
+      if (!preparedLosslessly && !requestIsStale()) {
+        await _services!.media.renderAudioProject(
+          previewMaps,
+          path,
+          bitrateKbps: previewBitrateKbps,
+          outputFormat: 'mp3',
+          onProgress: (fraction, stage) {
+            if (requestIsStale()) return;
+            setState(() {
+              _previewProgress = fraction.clamp(0.0, 1.0).toDouble();
+              _previewStage = _previewStageLabel(stage);
+            });
+          },
+          cancelSignal: cancel.future,
+        );
+      }
       if (requestIsStale()) {
         await _deletePreviewFile(path);
         return null;
@@ -1163,19 +1214,33 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
 
   Future<void> _showExport() async {
     if (_workspaceBlocked || _preparingPreview) return;
+    final currentExport = _currentRecipe.export;
+    final initialNameError = _services!.library.validateExportBaseName(
+      _track!,
+      currentExport.fileName,
+      currentExport.format.name,
+    );
+    final initialExport = initialNameError == null
+        ? currentExport
+        : _ExportSettings(
+            format: _track!.isMp3 ? _ExportFormat.mp3 : currentExport.format,
+            bitrateKbps: currentExport.bitrateKbps,
+            exportParts: currentExport.exportParts,
+            fileName: _services!.library.suggestExportBaseName(
+              _track!,
+              _track!.isMp3 ? 'mp3' : currentExport.format.name,
+            ),
+            legacyId3: currentExport.legacyId3,
+          );
     final settings = await showAppModalBottomSheet<_ExportSettings>(
       context: context,
       builder: (_) => _ExportSheet(
         track: _track!,
-        initial: _currentRecipe.export,
+        initial: initialExport,
         hasMarkers: _currentRecipe.markersMs.isNotEmpty,
       ),
     );
-    if (settings == null ||
-        !mounted ||
-        _exporting ||
-        _preparingPreview ||
-        _waveformLoading) {
+    if (settings == null || !mounted || _exporting || _preparingPreview) {
       return;
     }
     setState(() {
@@ -1186,8 +1251,17 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
 
     try {
       final recipe = _currentRecipe;
+      final automaticBitrate = await _services!.library.automaticMp3Bitrate(
+        _track!,
+      );
+      final renderSettings = _ExportSettings(
+        format: settings.format,
+        bitrateKbps: automaticBitrate,
+        exportParts: settings.exportParts,
+        fileName: settings.fileName,
+        legacyId3: settings.legacyId3,
+      );
       final tags = await _tagsFor(recipe.metadata);
-      if (!mounted) return;
       if (settings.exportParts && recipe.markersMs.isNotEmpty) {
         final boundaries = <int>{
           0,
@@ -1197,11 +1271,13 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         }.toList()..sort();
         for (var i = 0; i < boundaries.length - 1; i++) {
           if (boundaries[i + 1] - boundaries[i] < 1000) {
-            showSnack(
-              context,
-              'Every exported part must be at least 1 second. Move or remove nearby markers.',
-              isError: true,
-            );
+            if (mounted) {
+              showSnack(
+                context,
+                'Every exported part must be at least 1 second. Move or remove nearby markers.',
+                isError: true,
+              );
+            }
             return;
           }
         }
@@ -1231,7 +1307,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
         final result = await _services!.library.exportAudioProjectParts(
           _track!,
           parts: parts,
-          bitrateKbps: settings.bitrateKbps,
+          bitrateKbps: automaticBitrate,
           outputFormat: settings.format.name,
           writeId3v1: settings.legacyId3,
         );
@@ -1257,13 +1333,13 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
           clips: canonicalClips,
           durationMs: recipe.durationMs,
           tags: tags,
-          bitrateKbps: settings.bitrateKbps,
+          bitrateKbps: automaticBitrate,
           outputFormat: settings.format.name,
           writeId3v1: settings.legacyId3,
           outputBaseName: settings.fileName,
           renderedArtifact: _matchingPreviewArtifact(
             recipe,
-            settings,
+            renderSettings,
             canonicalClips,
           ),
         );
@@ -1348,9 +1424,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       builder: (context, _) {
         return PopScope<Object?>(
           key: const Key('audioEditorPopScope'),
-          // Keep the preview cache alive until export has either promoted it
-          // or completed its safe render fallback.
-          canPop: !_exporting,
+          canPop: true,
           onPopInvokedWithResult: (didPop, _) {
             if (didPop && _isEditorAudioCurrent) {
               unawaited(services.player.stop());
@@ -1376,16 +1450,6 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                       ),
                     ),
                   ),
-                  if (_waveformLoading)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: Center(
-                          child: _EditorLoadingNotice(
-                            progress: _waveformProgress,
-                          ),
-                        ),
-                      ),
-                    ),
                 ],
               ),
             ),
@@ -1417,7 +1481,7 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
     final theme = Theme.of(context);
     final compact = MediaQuery.sizeOf(context).width < 600;
     final controlsEnabled = !_workspaceBlocked;
-    final exportEnabled = controlsEnabled && !_preparingPreview;
+    final exportEnabled = controlsEnabled && !_preparingPreview && !_exporting;
     return AppBar(
       titleSpacing: compact ? 0 : 4,
       title: compact
@@ -1669,6 +1733,41 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       onSelectionChanged: _changeSelection,
       onViewportChanged: _changeViewport,
     );
+    final detailPane = Stack(
+      fit: StackFit.expand,
+      children: [
+        detail,
+        if (_envelope.isEmpty && !_waveformLoading)
+          PositionedDirectional(
+            top: 32,
+            end: 8,
+            child: OutlinedButton.icon(
+              key: const Key('audioEditorLoadWaveformButton'),
+              onPressed: _loadWaveform,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: theme.ink,
+                backgroundColor: theme.surface2.withValues(alpha: 0.94),
+                minimumSize: const Size(0, 34),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+                side: BorderSide(color: theme.hairline),
+                shape: const StadiumBorder(),
+                textStyle: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              icon: Icon(
+                _waveformFailed ? Icons.refresh : Icons.graphic_eq,
+                color: theme.accent,
+                size: 15,
+              ),
+              label: Text(_waveformFailed ? 'Retry waveform' : 'Show waveform'),
+            ),
+          ),
+      ],
+    );
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -1692,23 +1791,38 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                         ),
                       ),
                       if (_waveformLoading)
+                        TextButton(
+                          key: const Key('audioEditorCancelWaveformButton'),
+                          onPressed: _cancelWaveform,
+                          style: TextButton.styleFrom(
+                            minimumSize: Size.zero,
+                            padding: EdgeInsets.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          child: Text(
+                            _waveformProgress > 0
+                                ? 'Reading waveform ${(_waveformProgress * 100).round()}% · Cancel'
+                                : 'Reading waveform · Cancel',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                        )
+                      else if (_waveformFailed)
                         Text(
-                          _waveformProgress > 0
-                              ? 'Reading audio ${(_waveformProgress * 100).round()}%'
-                              : 'Reading audio…',
+                          'Waveform unavailable',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: theme.danger, fontSize: 11),
+                        )
+                      else if (!_waveformRequested)
+                        Text(
+                          'Optional visual guide',
+                          key: const Key('audioEditorWaveformOptionalLabel'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(color: theme.inkMuted, fontSize: 11),
-                        )
-                      else if (_waveformFailed)
-                        InkWell(
-                          onTap: _loadWaveform,
-                          child: Text(
-                            'Waveform unavailable · retry',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: theme.accent, fontSize: 11),
-                          ),
                         ),
                     ],
                   ),
@@ -1778,9 +1892,9 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
             ),
             const SizedBox(height: 8),
             if (detailedHeight.isFinite)
-              SizedBox(height: detailedHeight, child: detail)
+              SizedBox(height: detailedHeight, child: detailPane)
             else
-              Expanded(child: detail),
+              Expanded(child: detailPane),
             const SizedBox(height: 8),
             Row(
               children: [
@@ -2149,7 +2263,9 @@ class _EditorRecipe {
       comment: track.comment,
       artworkPath: track.artworkPath.isEmpty ? null : track.artworkPath,
     ),
-    export: _ExportSettings(fileName: sanitizeFileName(track.title)),
+    export: _ExportSettings(
+      fileName: '${sanitizeFileName(track.title)} - edited',
+    ),
   );
 
   factory _EditorRecipe.fromProject(editor.EditorProject project) {
@@ -2211,8 +2327,10 @@ class _EditorRecipe {
             : _ExportFormat.mp3,
         bitrateKbps: export.bitrateKbps,
         exportParts: export.splitMode == editor.EditorSplitMode.markers,
-        fileName: export.filenameTemplate == '{title}'
-            ? project.metadata.title
+        fileName:
+            export.filenameTemplate == '{title}' ||
+                export.filenameTemplate == project.metadata.title
+            ? '${sanitizeFileName(project.metadata.title)} - edited'
             : export.filenameTemplate,
         legacyId3: export.writeId3v1,
       ),
@@ -3123,68 +3241,6 @@ class _ToolButton extends StatelessWidget {
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                   ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _EditorLoadingNotice extends StatelessWidget {
-  const _EditorLoadingNotice({required this.progress});
-
-  final double progress;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final hasProgress = progress > 0;
-    final percent = (progress * 100).round().clamp(0, 100);
-    return Semantics(
-      key: const Key('audioEditorLoadingNotice'),
-      container: true,
-      liveRegion: true,
-      label: hasProgress
-          ? 'Preparing audio, $percent percent'
-          : 'Preparing audio',
-      child: Material(
-        color: theme.colorScheme.surface,
-        elevation: 6,
-        borderRadius: BorderRadius.circular(14),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 210, maxWidth: 280),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  width: 32,
-                  height: 32,
-                  child: CircularProgressIndicator(
-                    value: hasProgress ? progress.clamp(0.0, 1.0) : null,
-                    strokeWidth: 3,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  'Preparing audio…',
-                  style: TextStyle(
-                    color: theme.ink,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  hasProgress
-                      ? 'Reading waveform · $percent%'
-                      : 'Reading the source waveform',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: theme.inkMuted, fontSize: 12.5),
                 ),
               ],
             ),
@@ -4425,7 +4481,6 @@ class _ExportSheet extends StatefulWidget {
 
 class _ExportSheetState extends State<_ExportSheet> {
   late _ExportFormat _format;
-  late int _bitrate;
   late bool _parts;
   late bool _legacyId3;
   late final TextEditingController _fileName;
@@ -4433,8 +4488,7 @@ class _ExportSheetState extends State<_ExportSheet> {
   @override
   void initState() {
     super.initState();
-    _format = widget.initial.format;
-    _bitrate = widget.initial.bitrateKbps;
+    _format = widget.track.isMp3 ? _ExportFormat.mp3 : widget.initial.format;
     _parts = widget.initial.exportParts && widget.hasMarkers;
     _legacyId3 = widget.initial.legacyId3;
     _fileName = TextEditingController(text: widget.initial.fileName);
@@ -4449,6 +4503,12 @@ class _ExportSheetState extends State<_ExportSheet> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final library = AppScope.of(context).library;
+    final nameError = library.validateExportBaseName(
+      widget.track,
+      _fileName.text,
+      _format.name,
+    );
     return SingleChildScrollView(
       padding: sheetInsets(context),
       child: Column(
@@ -4476,40 +4536,37 @@ class _ExportSheetState extends State<_ExportSheet> {
             ],
           ),
           const SizedBox(height: 18),
-          SegmentedButton<_ExportFormat>(
-            segments: const [
-              ButtonSegment(
-                value: _ExportFormat.mp3,
-                label: Text('MP3'),
-                icon: Icon(Icons.audio_file),
+          if (widget.track.isMp3)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.speed),
+              title: const Text('Original MP3 quality'),
+              subtitle: const Text(
+                'Simple edits copy the original frames without conversion.',
               ),
-              ButtonSegment(
-                value: _ExportFormat.wav,
-                label: Text('WAV master'),
-                icon: Icon(Icons.graphic_eq),
-              ),
-            ],
-            selected: {_format},
-            onSelectionChanged: (value) =>
-                setState(() => _format = value.single),
-          ),
-          if (_format == _ExportFormat.mp3) ...[
-            const SizedBox(height: 18),
-            const Text(
-              'MP3 quality',
-              style: TextStyle(fontWeight: FontWeight.w600),
+            )
+          else ...[
+            Text(
+              'This source must be converted to create an edited file.',
+              style: TextStyle(color: theme.inkMuted, fontSize: 13),
             ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              children: [
-                for (final bitrate in [128, 192, 256, 320])
-                  ChoiceChip(
-                    label: Text('$bitrate kbps'),
-                    selected: _bitrate == bitrate,
-                    onSelected: (_) => setState(() => _bitrate = bitrate),
-                  ),
+            const SizedBox(height: 10),
+            SegmentedButton<_ExportFormat>(
+              segments: const [
+                ButtonSegment(
+                  value: _ExportFormat.mp3,
+                  label: Text('MP3'),
+                  icon: Icon(Icons.audio_file),
+                ),
+                ButtonSegment(
+                  value: _ExportFormat.wav,
+                  label: Text('WAV'),
+                  icon: Icon(Icons.graphic_eq),
+                ),
               ],
+              selected: {_format},
+              onSelectionChanged: (value) =>
+                  setState(() => _format = value.single),
             ),
           ],
           const SizedBox(height: 16),
@@ -4519,6 +4576,7 @@ class _ExportSheetState extends State<_ExportSheet> {
             decoration: InputDecoration(
               labelText: 'Output file name',
               suffixText: _format == _ExportFormat.mp3 ? '.mp3' : '.wav',
+              errorText: nameError,
             ),
           ),
           if (widget.hasMarkers)
@@ -4564,13 +4622,13 @@ class _ExportSheetState extends State<_ExportSheet> {
             width: double.infinity,
             child: FilledButton.icon(
               key: const Key('audioEditorStartExportButton'),
-              onPressed: _fileName.text.trim().isEmpty
+              onPressed: nameError != null
                   ? null
                   : () => Navigator.pop(
                       context,
                       _ExportSettings(
                         format: _format,
-                        bitrateKbps: _bitrate,
+                        bitrateKbps: widget.initial.bitrateKbps,
                         exportParts: _parts,
                         fileName: sanitizeFileName(_fileName.text),
                         legacyId3: _legacyId3,

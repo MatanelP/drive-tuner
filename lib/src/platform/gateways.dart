@@ -66,6 +66,7 @@ class AudioMetadata {
     this.album = '',
     this.durationMs = 0,
     this.mimeType = '',
+    this.bitrateKbps = 0,
   });
 
   final String title;
@@ -73,6 +74,21 @@ class AudioMetadata {
   final String album;
   final int durationMs;
   final String mimeType;
+  final int bitrateKbps;
+}
+
+class AppPackageInfo {
+  const AppPackageInfo({this.versionName = '0.0.0', this.versionCode = 0});
+
+  final String versionName;
+  final int versionCode;
+}
+
+class UpdateApkValidation {
+  const UpdateApkValidation({required this.valid, required this.message});
+
+  final bool valid;
+  final String message;
 }
 
 class PickedDocument {
@@ -236,6 +252,15 @@ abstract class SystemGateway {
   Future<void> setIdle(); // foreground service off
   Future<void> notify(String title, String text, {bool success = true});
   Future<void> requestNotificationPermission();
+  Future<AppPackageInfo> appPackageInfo();
+  Future<UpdateApkValidation> validateUpdateApk(
+    String path, {
+    required String expectedSha256,
+    required String expectedVersionName,
+  });
+  Future<bool> canRequestPackageInstalls();
+  Future<void> openInstallPermissionSettings();
+  Future<void> installUpdateApk(String path);
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +477,7 @@ class ChannelGateways
       album: (m['album'] as String?) ?? '',
       durationMs: (m['durationMs'] as num?)?.toInt() ?? 0,
       mimeType: (m['mime'] as String?) ?? '',
+      bitrateKbps: ((m['bitrate'] as num?)?.toInt() ?? 0) ~/ 1000,
     );
   }
 
@@ -617,4 +643,44 @@ class ChannelGateways
   @override
   Future<void> requestNotificationPermission() =>
       _method.invokeMethod('requestNotificationPermission');
+
+  @override
+  Future<AppPackageInfo> appPackageInfo() async {
+    final raw = await _method.invokeMethod('appPackageInfo');
+    final map = (raw as Map).cast<String, dynamic>();
+    return AppPackageInfo(
+      versionName: map['versionName'] as String? ?? '0.0.0',
+      versionCode: (map['versionCode'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  @override
+  Future<UpdateApkValidation> validateUpdateApk(
+    String path, {
+    required String expectedSha256,
+    required String expectedVersionName,
+  }) async {
+    final raw = await _method.invokeMethod('validateUpdateApk', {
+      'path': path,
+      'expectedSha256': expectedSha256,
+      'expectedVersionName': expectedVersionName,
+    });
+    final map = (raw as Map).cast<String, dynamic>();
+    return UpdateApkValidation(
+      valid: map['valid'] == true,
+      message: map['message'] as String? ?? 'Update validation failed',
+    );
+  }
+
+  @override
+  Future<bool> canRequestPackageInstalls() async =>
+      await _method.invokeMethod<bool>('canRequestPackageInstalls') ?? false;
+
+  @override
+  Future<void> openInstallPermissionSettings() =>
+      _method.invokeMethod('openInstallPermissionSettings');
+
+  @override
+  Future<void> installUpdateApk(String path) =>
+      _method.invokeMethod('installUpdateApk', {'path': path});
 }

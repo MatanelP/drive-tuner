@@ -150,14 +150,10 @@ void main() {
     expect(playerGateway.playCalls, hasLength(count));
   }
 
-  Future<Track> exportEditor(WidgetTester tester, {int? bitrateKbps}) async {
+  Future<Track> exportEditor(WidgetTester tester) async {
     final expectedTracks = services.library.tracks.length + 1;
     await tester.tap(find.byKey(const Key('audioEditorExportButton')));
     await tester.pumpAndSettle();
-    if (bitrateKbps != null) {
-      await tester.tap(find.text('$bitrateKbps kbps'));
-      await tester.pump();
-    }
     await tester.tap(find.byKey(const Key('audioEditorStartExportButton')));
     await tester.pump();
     for (
@@ -238,6 +234,8 @@ void main() {
     expect(find.text('A careful edit'), findsOneWidget);
     expect(find.text('Original safe'), findsOneWidget);
     expect(find.byType(EditorWaveform), findsNWidgets(2));
+    expect(find.text('Show waveform'), findsOneWidget);
+    expect(media.envelopeCallCount, 0);
     expect(find.byKey(const Key('audioEditorPlayButton')), findsOneWidget);
     expect(
       tester
@@ -289,7 +287,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Export new audio'), findsOneWidget);
-    expect(find.text('320 kbps'), findsOneWidget);
+    expect(find.text('Original MP3 quality'), findsOneWidget);
+    expect(find.textContaining('kbps'), findsNothing);
     expect(find.textContaining('stays unchanged'), findsOneWidget);
     expect(
       find.byKey(const Key('audioEditorStartExportButton')),
@@ -782,7 +781,6 @@ void main() {
 
     await tester.tap(find.byKey(const Key('audioEditorExportButton')));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('192 kbps'));
     await tester.tap(find.byKey(const Key('audioEditorStartExportButton')));
     await tester.pump();
     for (var i = 0; i < 100 && services.library.tracks.length < 2; i++) {
@@ -815,34 +813,32 @@ void main() {
     );
   });
 
-  testWidgets('blocks the editor while the source waveform is preparing', (
-    tester,
-  ) async {
+  testWidgets('waveform is opt-in and never blocks editing', (tester) async {
     final waveform = Completer<List<double>>();
     media.envelopeOverride = () => waveform.future;
     await pumpEditor(tester, settle: false);
     await tester.pump();
 
-    expect(find.byKey(const Key('audioEditorLoadingNotice')), findsOneWidget);
-    expect(find.text('Preparing audio…'), findsOneWidget);
+    expect(media.envelopeCallCount, 0);
     expect(
-      tester
-          .widget<AbsorbPointer>(
-            find.byKey(const Key('audioEditorInteractionBlocker')),
-          )
-          .absorbing,
-      isTrue,
+      find.byKey(const Key('audioEditorLoadWaveformButton')),
+      findsOneWidget,
     );
     expect(
-      tester
-          .widget<IconButton>(find.byKey(const Key('audioEditorExportButton')))
-          .onPressed,
-      isNull,
+      find.byKey(const Key('audioEditorWaveformOptionalLabel')),
+      findsOneWidget,
     );
-
-    waveform.complete(List<double>.filled(100, -12));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('audioEditorLoadingNotice')), findsNothing);
+    final waveformRect = tester.getRect(
+      find.byKey(const Key('audioEditorDetailedWaveform')),
+    );
+    final loadButtonRect = tester.getRect(
+      find.byKey(const Key('audioEditorLoadWaveformButton')),
+    );
+    expect(waveformRect.contains(loadButtonRect.center), isTrue);
+    expect(loadButtonRect.top, greaterThanOrEqualTo(waveformRect.top));
+    expect(loadButtonRect.bottom, lessThanOrEqualTo(waveformRect.bottom));
+    expect(loadButtonRect.center.dy, lessThan(waveformRect.center.dy));
+    expect(loadButtonRect.height, lessThanOrEqualTo(40));
     expect(
       tester
           .widget<AbsorbPointer>(
@@ -856,6 +852,86 @@ void main() {
           .widget<IconButton>(find.byKey(const Key('audioEditorExportButton')))
           .onPressed,
       isNotNull,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorLoadWaveformButton')));
+    await tester.pump();
+    expect(media.envelopeCallCount, 1);
+    expect(
+      find.byKey(const Key('audioEditorCancelWaveformButton')),
+      findsOneWidget,
+    );
+    expect(
+      tester
+          .widget<AbsorbPointer>(
+            find.byKey(const Key('audioEditorInteractionBlocker')),
+          )
+          .absorbing,
+      isFalse,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorForwardButton')));
+    await tester.pump();
+    await tester.scrollUntilVisible(
+      find.text('Split'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pump();
+    await tester.tap(find.text('Split'));
+    await tester.pump();
+    final draft = await waitForDraft(
+      tester,
+      (project) => project.clips.length == 2,
+    );
+    expect(draft.durationMs, 60000);
+
+    waveform.complete(List<double>.filled(100, -12));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isNotEmpty,
+    );
+  });
+
+  testWidgets('cached waveform also stays hidden until requested', (
+    tester,
+  ) async {
+    await tester.runAsync(
+      () => services.editorDrafts.saveWaveform(
+        'editor-track',
+        fingerprint: '${sourceFile.path}|4000000|60000',
+        bucketMs: 20,
+        values: List<double>.filled(100, -9),
+      ),
+    );
+    await pumpEditor(tester);
+
+    expect(media.envelopeCallCount, 0);
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isEmpty,
+    );
+
+    await tester.tap(find.byKey(const Key('audioEditorLoadWaveformButton')));
+    await tester.pump();
+
+    expect(media.envelopeCallCount, 0);
+    expect(
+      tester
+          .widget<EditorWaveform>(
+            find.byKey(const Key('audioEditorDetailedWaveform')),
+          )
+          .envelope,
+      isNotEmpty,
     );
   });
 
@@ -1194,29 +1270,31 @@ void main() {
     final exported = await exportEditor(tester);
 
     expect(media.renderedProjects, hasLength(1));
-    expect(media.lastRenderBitrateKbps, 320);
+    expect(media.lastRenderBitrateKbps, 192);
     expect(exported.status, TrackStatus.edited);
     expect(exported.durationMs, 60000);
     expect(exported.filePath, isNot(preview.path));
     expect(await tester.runAsync(preview.readAsBytes), previewBytes);
   });
 
-  testWidgets('changed export bitrate bypasses an incompatible preview', (
-    tester,
-  ) async {
-    await tester.runAsync(
-      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
-    );
-    await pumpEditor(tester);
-    await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
-    await waitForRenderCount(tester, 1);
-    await waitForPlayCount(tester, 1);
+  testWidgets(
+    'export has no bitrate picker and reuses automatic-quality preview',
+    (tester) async {
+      await tester.runAsync(
+        () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+      );
+      await pumpEditor(tester);
+      await tester.tap(find.byKey(const Key('audioEditorPlayButton')));
+      await waitForRenderCount(tester, 1);
+      await waitForPlayCount(tester, 1);
 
-    await exportEditor(tester, bitrateKbps: 192);
+      await exportEditor(tester);
 
-    expect(media.renderedProjects, hasLength(2));
-    expect(media.lastRenderBitrateKbps, 192);
-  });
+      expect(find.textContaining('kbps'), findsNothing);
+      expect(media.renderedProjects, hasLength(1));
+      expect(media.lastRenderBitrateKbps, 192);
+    },
+  );
 
   testWidgets('audio edit invalidates cached artifact before export', (
     tester,
@@ -1500,9 +1578,12 @@ void main() {
     expect(playerGateway.playCalls.single.endMs, 5000);
   });
 
-  testWidgets('export blocks preview and edit mutations until render ends', (
+  testWidgets('export keeps navigation and editor interactions available', (
     tester,
   ) async {
+    await tester.runAsync(
+      () => seedDraft(effects: const ClipEffects(gainDb: 2)),
+    );
     await pumpEditor(tester, size: const Size(800, 760));
     await tester.scrollUntilVisible(
       find.text('Crop'),
@@ -1531,7 +1612,7 @@ void main() {
             find.byKey(const Key('audioEditorPopScope')),
           )
           .canPop,
-      isFalse,
+      isTrue,
     );
     expect(
       tester
@@ -1539,7 +1620,7 @@ void main() {
             find.byKey(const Key('audioEditorInteractionBlocker')),
           )
           .absorbing,
-      isTrue,
+      isFalse,
     );
     expect(
       tester
@@ -1608,7 +1689,7 @@ void main() {
             ),
           )
           .onPressed,
-      isNull,
+      isNotNull,
     );
   });
 

@@ -3,11 +3,13 @@ import 'dart:io';
 
 import 'package:drive_tuner/src/controllers/controllers.dart';
 import 'package:drive_tuner/src/data/store.dart';
+import 'package:drive_tuner/src/domain/models.dart';
 import 'package:drive_tuner/src/editor/draft_store.dart';
 import 'package:drive_tuner/src/net/downloader.dart';
 import 'package:drive_tuner/src/net/podcast_resolver.dart';
 import 'package:drive_tuner/src/net/rss.dart';
 import 'package:drive_tuner/src/net/youtube.dart';
+import 'package:drive_tuner/src/update/updater.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
@@ -316,10 +318,10 @@ void main() {
     expect(library.tracks.single.title, 'Video title');
     expect(library.tracks.single.artist, 'Channel name');
     expect(library.tracks.single.artworkUrl, youTubeThumbnailUrl('abc123'));
-    expect(library.tracks.single.filePath.endsWith('.mp3'), isTrue);
+    expect(library.tracks.single.filePath.endsWith('.m4a'), isTrue);
     expect(File(library.tracks.single.filePath).existsSync(), isTrue);
     expect(activity.tasks.single.progress, 1);
-    expect(activity.tasks.single.detail, 'Converting to MP3 100%');
+    expect(activity.tasks.single.state, AppTaskState.done);
   });
 
   test('shared text import starts the same direct download flow', () async {
@@ -358,6 +360,13 @@ void main() {
       library: library,
     );
     final drive = DriveController(saf: saf, usb: usb, system: system);
+    final updates = UpdateController(
+      store: JsonStore(Directory('${dir.path}/updates')),
+      downloader: downloader,
+      activity: activity,
+      system: system,
+      cacheDir: dir.path,
+    );
     final services = AppServices(
       settings: settings,
       activity: activity,
@@ -379,6 +388,7 @@ void main() {
       editorDrafts: EditorDraftStore(
         JsonStore(Directory('${dir.path}/editor-projects')),
       ),
+      updates: updates,
     );
     final reports = <String>[];
 

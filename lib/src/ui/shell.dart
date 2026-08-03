@@ -10,6 +10,7 @@ import 'drive_screen.dart';
 import 'library_screen.dart';
 import 'settings_screen.dart';
 import 'transfer_screen.dart';
+import 'update_sheet.dart';
 import 'widgets.dart';
 
 class HomeShell extends StatefulWidget {
@@ -19,11 +20,12 @@ class HomeShell extends StatefulWidget {
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _tab = 0;
   AppServices? _shareServices;
   StreamSubscription<String>? _shareSub;
   int _seenAttachSignal = 0;
+  String? _promptedUpdateVersion;
 
   @override
   void didChangeDependencies() {
@@ -32,21 +34,76 @@ class _HomeShellState extends State<HomeShell> {
     if (identical(_shareServices, services)) return;
     _shareSub?.cancel();
     _shareServices?.drive.removeListener(_handleDriveAttach);
+    _shareServices?.updates.removeListener(_handleUpdateState);
     _shareServices = services;
     _shareSub = services.share.sharedText.listen(
       _handleSharedText,
       onError: (_) {},
     );
     services.drive.addListener(_handleDriveAttach);
+    services.updates.addListener(_handleUpdateState);
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_consumeInitialShare(services));
     _handleDriveAttach();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(services.updates.check());
+    });
   }
 
   @override
   void dispose() {
     _shareSub?.cancel();
     _shareServices?.drive.removeListener(_handleDriveAttach);
+    _shareServices?.updates.removeListener(_handleUpdateState);
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_shareServices?.updates.resumeInstallAfterPermission());
+    }
+  }
+
+  void _handleUpdateState() {
+    if (!mounted) return;
+    final updates = _shareServices!.updates;
+    final version = updates.release?.version;
+    if (!updates.shouldPrompt ||
+        version == null ||
+        version == _promptedUpdateVersion) {
+      return;
+    }
+    _promptedUpdateVersion = version;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !updates.shouldPrompt) return;
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.hideCurrentMaterialBanner();
+      messenger.showMaterialBanner(
+        MaterialBanner(
+          leading: const Icon(Icons.system_update_alt),
+          content: Text('DriveTuner $version is available.'),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                messenger.hideCurrentMaterialBanner();
+                await updates.defer();
+              },
+              child: const Text('Later'),
+            ),
+            TextButton(
+              onPressed: () {
+                messenger.hideCurrentMaterialBanner();
+                showUpdateSheet(context, updates);
+              },
+              child: const Text('View update'),
+            ),
+          ],
+        ),
+      );
+    });
   }
 
   void _handleDriveAttach() {
@@ -290,6 +347,7 @@ class _ActivityRow extends StatelessWidget {
       AppTaskKind.sync => Icons.usb,
       AppTaskKind.import => Icons.file_open_outlined,
       AppTaskKind.edit => Icons.graphic_eq,
+      AppTaskKind.update => Icons.system_update_alt,
     };
     final (statusText, statusColor) = switch (task.state) {
       AppTaskState.running => ('', theme.inkMuted),
