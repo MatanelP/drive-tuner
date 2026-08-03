@@ -828,6 +828,16 @@ void main() {
       find.byKey(const Key('audioEditorWaveformOptionalLabel')),
       findsOneWidget,
     );
+    final waveformRect = tester.getRect(
+      find.byKey(const Key('audioEditorDetailedWaveform')),
+    );
+    final loadButtonRect = tester.getRect(
+      find.byKey(const Key('audioEditorLoadWaveformButton')),
+    );
+    expect(waveformRect.contains(loadButtonRect.center), isTrue);
+    expect(loadButtonRect.top, greaterThanOrEqualTo(waveformRect.top));
+    expect(loadButtonRect.bottom, lessThanOrEqualTo(waveformRect.bottom));
+    expect(loadButtonRect.center.dy, lessThan(waveformRect.center.dy));
     expect(
       tester
           .widget<AbsorbPointer>(

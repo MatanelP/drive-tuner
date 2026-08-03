@@ -1733,6 +1733,30 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
       onSelectionChanged: _changeSelection,
       onViewportChanged: _changeViewport,
     );
+    final detailPane = Stack(
+      fit: StackFit.expand,
+      children: [
+        detail,
+        if (_envelope.isEmpty && !_waveformLoading)
+          Align(
+            alignment: Alignment.topCenter,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: FilledButton.tonalIcon(
+                key: const Key('audioEditorLoadWaveformButton'),
+                onPressed: _loadWaveform,
+                icon: Icon(
+                  _waveformFailed ? Icons.refresh : Icons.graphic_eq,
+                  size: 18,
+                ),
+                label: Text(
+                  _waveformFailed ? 'Retry waveform' : 'Show waveform',
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -1834,20 +1858,6 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
                 ),
               ],
             ),
-            if (_envelope.isEmpty && !_waveformLoading) ...[
-              const SizedBox(height: 8),
-              FilledButton.tonalIcon(
-                key: const Key('audioEditorLoadWaveformButton'),
-                onPressed: _loadWaveform,
-                icon: Icon(
-                  _waveformFailed ? Icons.refresh : Icons.graphic_eq,
-                  size: 18,
-                ),
-                label: Text(
-                  _waveformFailed ? 'Retry waveform' : 'Show waveform',
-                ),
-              ),
-            ],
             SizedBox(
               height: 54,
               child: EditorWaveform(
@@ -1871,9 +1881,9 @@ class _AudioEditorScreenState extends State<AudioEditorScreen> {
             ),
             const SizedBox(height: 8),
             if (detailedHeight.isFinite)
-              SizedBox(height: detailedHeight, child: detail)
+              SizedBox(height: detailedHeight, child: detailPane)
             else
-              Expanded(child: detail),
+              Expanded(child: detailPane),
             const SizedBox(height: 8),
             Row(
               children: [
