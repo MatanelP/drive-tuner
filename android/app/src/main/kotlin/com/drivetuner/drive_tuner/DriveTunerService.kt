@@ -25,7 +25,10 @@ class DriveTunerService : Service() {
         val title = intent?.getStringExtra("title") ?: "DriveTuner"
         val text = intent?.getStringExtra("text") ?: "Working…"
         startInForeground(buildNotification(this, title, text))
-        return START_NOT_STICKY
+        // Keep the foreground worker alive when the Activity/task is removed.
+        // The Dart download owns the actual transfer while the process remains
+        // alive; this service prevents Android from treating the app as idle.
+        return START_STICKY
     }
 
     private fun startInForeground(notification: Notification) {

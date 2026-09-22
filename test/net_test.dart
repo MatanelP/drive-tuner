@@ -215,6 +215,28 @@ void main() {
     expect(durations, isNot(contains('liveVideo333')));
   });
 
+  test('YouTube audio candidates prefer direct audio over HLS fallback', () {
+    final streams = pickAudioStreams({
+      'playabilityStatus': {'status': 'OK'},
+      'videoDetails': {'title': 'Video', 'lengthSeconds': '10'},
+      'streamingData': {
+        'hlsManifestUrl': 'https://example.com/audio.m3u8',
+        'adaptiveFormats': [
+          {
+            'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+            'url': 'https://example.com/audio.m4a',
+            'bitrate': 128000,
+          },
+        ],
+      },
+    });
+
+    expect(streams.first.isHls, isFalse);
+    expect(streams.first.extension, '.m4a');
+    expect(streams.last.isHls, isTrue);
+    expect(streams.last.extension, '.aac');
+  });
+
   test('YouTube feed source image uses channel avatar', () async {
     final resolver = PodcastResolver(_FakeYouTubeFeedDownloader());
     final feed = await resolver.fetchFeed(
@@ -254,6 +276,66 @@ void main() {
       results.single.feedUrl,
       contains('channel_id=UC1234567890abcdefghi'),
     );
+  });
+
+  test('Eco99fm program links resolve to their downloadable episode', () async {
+    final resolver = PodcastResolver(_FakeEco99Downloader());
+    final resolved = await resolver.resolve(
+      'https://eco99fm.maariv.co.il/program/%D7%91%D7%95%D7%A7%D7%A8_%D7%97%D7%93%D7%A9/41389',
+    );
+
+    expect(resolved, isA<ResolvedShow>());
+    final show = resolved as ResolvedShow;
+    expect(show.feed.title, 'בוקר חדש');
+    expect(show.feed.author, 'eco99fm');
+    expect(show.feedUrl, 'https://eco99fm.maariv.co.il/category/32');
+    expect(show.matchedEpisode?.title, 'בוקר חדש - יום ה\'');
+    expect(
+      show.matchedEpisode?.audioUrl,
+      'https://a99.mediacast.co.il/99fm/mediafiles/new_boker_full_170926.mp3?attachment=true',
+    );
+    expect(show.feed.episodes, hasLength(2));
+    expect(
+      show.feed.episodes.map((episode) => episode.title),
+      contains('בוקר חדש - יום ד\''),
+    );
+  });
+
+  test('Eco99fm short links follow to the same source', () async {
+    final resolver = PodcastResolver(_FakeEco99Downloader());
+    final resolved = await resolver.resolve(
+      'https://eco99fm.page.link/p4JdXEzGtTGiroYS9',
+    );
+
+    expect(resolved, isA<ResolvedShow>());
+    final show = resolved as ResolvedShow;
+    expect(show.matchedEpisode, isNotNull);
+    expect(show.feed.episodes, hasLength(2));
+  });
+
+  test('Eco99 category links resolve to the same stable source', () async {
+    final resolver = PodcastResolver(_FakeEco99Downloader());
+    final resolved = await resolver.resolve(
+      'https://eco99fm.maariv.co.il/category/32',
+    );
+
+    expect(resolved, isA<ResolvedShow>());
+    final show = resolved as ResolvedShow;
+    expect(show.feedUrl, 'https://eco99fm.maariv.co.il/category/32');
+    expect(show.feed.episodes, hasLength(2));
+  });
+
+  test('Eco99fm shared episode links keep the whole category feed', () async {
+    final resolver = PodcastResolver(_FakeEco99Downloader());
+    final resolved = await resolver.resolve(
+      'https://eco99fm.page.link/jgEcSkgwoBJsY8yA9',
+    );
+
+    expect(resolved, isA<ResolvedShow>());
+    final show = resolved as ResolvedShow;
+    expect(show.matchedEpisode?.audioUrl, contains('fast_170926.mp3'));
+    expect(show.feed.episodes, hasLength(2));
+    expect(show.feed.episodes.first.durationMs, 123000);
   });
 
   test('YouTube audio stream retries when a client is rejected', () async {
@@ -758,6 +840,78 @@ class _FakeYouTubeFeedDownloader extends Downloader {
 {"avatar":{"thumbnails":[{"url":"https://yt3.ggpht.com/channel-avatar","width":88}]}},
 {"videoRenderer":{"videoId":"abc123DEF45","lengthText":{"simpleText":"1:05"}}}
 ''';
+    }
+    throw DownloadFailure('Unexpected URL $url');
+  }
+}
+
+class _FakeEco99Downloader extends Downloader {
+  @override
+  Future<int?> probeMp3Duration(Uri url) async => 123000;
+
+  @override
+  Future<Uri> resolveRedirect(Uri url) async =>
+      url.path.contains('jgEcSkgwoBJsY8yA9')
+      ? Uri.parse(
+          'https://eco99fm.maariv.co.il/program/%D7%98%D7%9C_%D7%95%D7%90%D7%91%D7%99%D7%A2%D7%93/41382',
+        )
+      : Uri.parse('https://eco99fm.maariv.co.il/playlist/15634?referral');
+
+  @override
+  Future<String> fetchText(Uri url, {int maxBytes = 8 * 1024 * 1024}) async {
+    if (url.path == '/api/v1/public/programs/program/41389') {
+      return jsonEncode({
+        'item': {
+          'name': 'בוקר חדש - יום ה\'',
+          'download_url':
+              'https://a99.mediacast.co.il/99fm/mediafiles/new_boker_full_170926.mp3?attachment=true',
+          'insert_date': '2026-09-17T08:17:00.000Z',
+          'original_category_id': 32,
+          'image_url': 'https://eco99fm.maariv.co.il/program.png',
+        },
+      });
+    }
+    if (url.path == '/api/v1/public/programs/program/41382') {
+      return jsonEncode({
+        'item': {
+          'name': 'צום ומצפן - 17.9.26',
+          'download_url':
+              'https://a99.mediacast.co.il/99fm/mediafiles/fast_170926.mp3?attachment=true',
+          'insert_date': '2026-09-17T04:42:00.000Z',
+          'original_category_id': '31',
+          'image_url': 'https://eco99fm.maariv.co.il/program.png',
+        },
+      });
+    }
+    if (url.path == '/api/v1/public/programs') {
+      return jsonEncode({
+        'programs': [
+          {
+            'name': 'בוקר חדש - יום ה\'',
+            'original_category_id': 32,
+            'download_url':
+                'https://a99.mediacast.co.il/99fm/mediafiles/new_boker_full_170926.mp3?attachment=true',
+            'insert_date': '2026-09-17T08:17:00.000Z',
+          },
+          {
+            'name': 'בוקר חדש - יום ד\'',
+            'download_url':
+                'https://a99.mediacast.co.il/99fm/mediafiles/new_boker_full_160926.mp3?attachment=true',
+            'insert_date': '2026-09-16T08:17:00.000Z',
+          },
+        ],
+      });
+    }
+    if (url.path == '/api/v1/public/playlist/15634') {
+      return jsonEncode({
+        'item': {
+          'name_he': 'בוקר חדש - 17.9.26',
+          'url':
+              'https://a99.livecdn.biz/99fm/mediafiles/new_boker_full_music_170926.mp3',
+          'publish_date': '2026-09-27T06:30:00.000Z',
+          'image': 'https://eco99fm.maariv.co.il/playlist.png',
+        },
+      });
     }
     throw DownloadFailure('Unexpected URL $url');
   }

@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../audio/mp3.dart';
+
 class DownloadCancelled implements Exception {}
 
 class DownloadFailure implements Exception {
@@ -175,6 +177,44 @@ class Downloader {
     return fetchTextWithHeaders(url, maxBytes: maxBytes);
   }
 
+  /// Reads only the beginning of an MP3 and uses its bitrate plus the remote
+  /// content length to estimate duration. This keeps source lists informative
+  /// without downloading each episode.
+  Future<int?> probeMp3Duration(Uri url) async {
+    try {
+      final request = await _client.getUrl(url);
+      request.followRedirects = true;
+      request.maxRedirects = 8;
+      request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-65535');
+      final response = await request.close();
+      if (response.statusCode != 200 && response.statusCode != 206) {
+        await response.drain<void>();
+        return null;
+      }
+      final total =
+          _contentRangeTotal(
+            response.headers.value(HttpHeaders.contentRangeHeader),
+          ) ??
+          (response.statusCode == 200 && response.contentLength > 0
+              ? response.contentLength
+              : null);
+      final buffer = BytesBuilder(copy: false);
+      await for (final chunk in response) {
+        buffer.add(chunk);
+        if (buffer.length >= 64 * 1024) break;
+      }
+      final info = inspectMp3(buffer.takeBytes());
+      if (info == null || info.averageBitrateKbps <= 0) return null;
+      if (total != null && total > 0) {
+        return (total * 8 / info.averageBitrateKbps).round();
+      }
+      return info.durationMs > 0 ? info.durationMs : null;
+    } catch (_) {
+      // Duration is optional metadata; a failed probe must not block a source.
+      return null;
+    }
+  }
+
   Future<String> fetchTextWithHeaders(
     Uri url, {
     int maxBytes = 8 * 1024 * 1024,
@@ -203,6 +243,32 @@ class Downloader {
       rethrow;
     } catch (e) {
       throw DownloadFailure('Request failed: $e');
+    }
+  }
+
+  /// Follows HTTP redirects and returns the final URL without downloading the
+  /// response body. Used for share links that redirect to a provider page.
+  Future<Uri> resolveRedirect(Uri url) async {
+    var current = url;
+    try {
+      for (var i = 0; i < 8; i++) {
+        final request = await _client.getUrl(current);
+        request.followRedirects = false;
+        final response = await request.close();
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        await response.drain<void>();
+        if (location == null ||
+            response.statusCode < 300 ||
+            response.statusCode >= 400) {
+          return current;
+        }
+        current = current.resolve(location);
+      }
+      throw DownloadFailure('Too many redirects');
+    } on DownloadFailure {
+      rethrow;
+    } catch (e) {
+      throw DownloadFailure('Could not follow link: $e');
     }
   }
 

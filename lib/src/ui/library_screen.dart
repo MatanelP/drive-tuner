@@ -35,27 +35,39 @@ class _LibraryScreenState extends State<LibraryScreen> {
       ]),
       builder: (context, _) {
         final library = services.library;
-        final selecting = library.selectedIds.isNotEmpty;
         final showingTracks = _view == _MediaView.tracks;
+        final selectedCount = showingTracks
+            ? library.selectedIds.length
+            : services.podcasts.selectedFeedUrls.length;
+        final selecting = selectedCount > 0;
         return Scaffold(
           appBar: AppBar(
-            title: Text(
-              selecting ? '${library.selectedIds.length} selected' : 'Media',
-            ),
+            title: Text(selecting ? '$selectedCount selected' : 'Media'),
             leading: selecting
                 ? IconButton(
                     icon: const Icon(Icons.close),
                     tooltip: 'Clear selection',
-                    onPressed: library.clearSelection,
+                    onPressed: () {
+                      library.clearSelection();
+                      services.podcasts.clearShowSelection();
+                    },
                   )
                 : null,
             actions: [
               if (selecting) ...[
                 IconButton(
+                  tooltip: 'Select all',
+                  icon: const Icon(Icons.select_all),
+                  onPressed: () => showingTracks
+                      ? library.selectAll()
+                      : services.podcasts.selectAllShows(),
+                ),
+                IconButton(
                   tooltip: 'Delete selected',
                   icon: const Icon(Icons.delete_outline),
-                  onPressed: () =>
-                      _deleteTracks(context, library.selectedTracks),
+                  onPressed: () => showingTracks
+                      ? _deleteTracks(context, library.selectedTracks)
+                      : _deleteShows(context, services.podcasts.selectedShows),
                 ),
               ],
               const ActivityButton(),
@@ -75,7 +87,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 view: _view,
                 trackCount: library.tracks.length,
                 sourceCount: services.podcasts.shows.length,
-                onChanged: (view) => setState(() => _view = view),
+                onChanged: (view) {
+                  library.clearSelection();
+                  services.podcasts.clearShowSelection();
+                  setState(() => _view = view);
+                },
               ),
               Expanded(
                 child: showingTracks
@@ -192,6 +208,26 @@ Future<void> _deleteTracks(BuildContext context, List<Track> tracks) async {
       label: 'Undo',
       onPressed: services.library.undoDelete,
     ),
+  );
+}
+
+Future<void> _deleteShows(BuildContext context, List<PodcastShow> shows) async {
+  final services = AppScope.of(context);
+  if (shows.isEmpty) return;
+  final ok = await confirm(
+    context,
+    title: 'Remove ${shows.length} source${shows.length == 1 ? '' : 's'}?',
+    message:
+        'Downloaded episodes stay in your library; only these sources are removed.',
+    confirmLabel: 'Remove',
+    destructive: true,
+  );
+  if (!ok || !context.mounted) return;
+  await services.podcasts.removeShows(shows);
+  if (!context.mounted) return;
+  showSnack(
+    context,
+    'Removed ${shows.length} source${shows.length == 1 ? '' : 's'}',
   );
 }
 
@@ -585,7 +621,7 @@ class _ImportSheetState extends State<_ImportSheet> {
             onSubmitted: (_) => _submitUrl(),
             decoration: InputDecoration(
               hintText:
-                  'Audio URL, RSS, Spotify, YouTube channel, or video link',
+                  'Audio URL, RSS, Spotify, YouTube, or Eco99fm program link',
               prefixIcon: const Icon(Icons.link, size: 20),
               errorText: _error,
             ),

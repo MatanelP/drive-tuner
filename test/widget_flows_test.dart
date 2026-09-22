@@ -40,6 +40,8 @@ void main() {
     String title = 'Morning Mix',
     String artist = 'Radio',
     String? originUrl,
+    int durationMs = 1300,
+    DateTime? originPublishedAt,
   }) async {
     return (await tester.runAsync(() async {
       final path = '${tmp.path}/audio/$id.mp3';
@@ -49,9 +51,10 @@ void main() {
         filePath: path,
         title: title,
         artist: artist,
-        durationMs: 1300,
+        durationMs: durationMs,
         sizeBytes: File(path).lengthSync(),
         originUrl: originUrl,
+        originPublishedAt: originPublishedAt,
       );
       services.library.tracks.add(track);
       return track;
@@ -479,6 +482,56 @@ void main() {
     expect(find.byTooltip('Download episode'), findsOneWidget);
     expect(find.byTooltip('Length 0:01'), findsOneWidget);
     expect(find.byTooltip('Length unavailable'), findsOneWidget);
+  });
+
+  testWidgets('same-titled source episodes use date and length identity', (
+    tester,
+  ) async {
+    await init(tester);
+    const feedUrl = 'https://example.com/duplicate.xml';
+    final olderDate = DateTime.utc(2026, 9, 16, 8);
+    final newerDate = DateTime.utc(2026, 9, 17, 8);
+    final downloaded = FeedEpisode(
+      title: 'Repeated episode',
+      audioUrl: 'https://example.com/old.mp3',
+      durationMs: 65000,
+      publishedAt: olderDate,
+    );
+    final other = FeedEpisode(
+      title: 'Repeated episode',
+      audioUrl: 'https://example.com/new.mp3',
+      durationMs: 70000,
+      publishedAt: newerDate,
+    );
+    const show = PodcastShow(
+      feedUrl: feedUrl,
+      name: 'Duplicate source',
+      author: 'Radio',
+    );
+    services.podcasts.feeds[feedUrl] = Feed(
+      title: show.name,
+      author: show.author,
+      episodes: [downloaded, other],
+    );
+    services.podcasts.shows.add(show);
+    await seedTrack(
+      tester,
+      'duplicate-episode',
+      title: downloaded.title,
+      artist: show.name,
+      durationMs: downloaded.durationMs!,
+      originPublishedAt: downloaded.publishedAt,
+    );
+    await pumpApp(tester);
+
+    expect(services.podcasts.downloadedEpisodeCount(show), 1);
+    await tester.tap(find.text('Sources (1)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(show.name));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('In your library'), findsOneWidget);
+    expect(find.byTooltip('Download episode'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('loading sources repairs duplicate YouTube channels', (

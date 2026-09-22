@@ -136,7 +136,12 @@ Map<String, int> extractYouTubeVideoDurations(String html) {
       final text = RegExp(
         r'"(?:simpleText|text)"\s*:\s*"(\d{1,3}:\d{2}(?::\d{2})?)"',
       ).firstMatch(block)?.group(1);
-      final durationMs = text == null ? null : _clockDurationMs(text);
+      final accessibility = RegExp(
+        r'"label"\s*:\s*"((?:\d+\s+hours?,?\s*)?(?:\d+\s+minutes?,?\s*)?\d+\s+seconds?)"',
+      ).firstMatch(block)?.group(1);
+      final durationMs = text == null
+          ? _naturalDurationMs(accessibility)
+          : _clockDurationMs(text);
       if (durationMs != null && durationMs > 0) {
         durations[videoId] = durationMs;
       }
@@ -158,6 +163,27 @@ int? _clockDurationMs(String text) {
     seconds = seconds * 60 + value;
   }
   return seconds * 1000;
+}
+
+int? _naturalDurationMs(String? text) {
+  if (text == null) return null;
+  final hours =
+      int.tryParse(
+        RegExp(r'(\d+)\s+hours?').firstMatch(text)?.group(1) ?? '',
+      ) ??
+      0;
+  final minutes =
+      int.tryParse(
+        RegExp(r'(\d+)\s+minutes?').firstMatch(text)?.group(1) ?? '',
+      ) ??
+      0;
+  final seconds =
+      int.tryParse(
+        RegExp(r'(\d+)\s+seconds?').firstMatch(text)?.group(1) ?? '',
+      ) ??
+      0;
+  final total = hours * 3600 + minutes * 60 + seconds;
+  return total > 0 ? total * 1000 : null;
 }
 
 Iterable<String> _rendererBlocks(String html, String rendererName) sync* {
@@ -234,7 +260,10 @@ List<YouTubeAudioStream> pickAudioStreams(
         title: (details['title'] as String?) ?? 'YouTube audio',
         author: (details['author'] as String?) ?? 'YouTube',
         durationMs: seconds * 1000,
-        extension: '.ts',
+        // downloadHls concatenates YouTube's audio segments.  The current
+        // HLS audio playlists contain ADTS AAC, not an MPEG-TS container.
+        // Keeping the real extension lets Android select the correct parser.
+        extension: '.aac',
         userAgent: userAgent,
         referer: referer,
         clientName: '$clientName HLS',
@@ -277,6 +306,10 @@ List<YouTubeAudioStream> pickAudioStreams(
       );
     }),
   );
+  streams.sort((a, b) {
+    if (a.isHls != b.isHls) return a.isHls ? 1 : -1;
+    return 0;
+  });
   return streams;
 }
 
@@ -357,6 +390,48 @@ class YouTubeResolver {
     } catch (_) {
       return const YouTubeChannelMetadata();
     }
+  }
+
+  /// Gets duration without requiring a downloadable Googlevideo URL. This is
+  /// used to fill channel source rows when YouTube omits duration badges.
+  Future<int?> durationForVideo(String videoId) async {
+    final visitorData = await _visitorDataForVideo(videoId);
+    for (final client in _innerTubeClients.take(3)) {
+      try {
+        final body = await _http.postJson(
+          Uri.parse(
+            'https://${client.host}/youtubei/v1/player?key=$_innertubeKey&prettyPrint=false',
+          ),
+          {
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+            'context': {
+              'client': {
+                ...client.context,
+                if (client.userAgent != null) 'userAgent': client.userAgent!,
+                'hl': 'en',
+                'gl': 'US',
+              },
+            },
+          },
+          userAgent: client.userAgent,
+          headers: {
+            if (client.clientCode != null)
+              'X-YouTube-Client-Name': client.clientCode!,
+            'X-YouTube-Client-Version': client.clientVersion,
+            'Origin': 'https://${client.host}',
+            if (visitorData.isNotEmpty) 'X-Goog-Visitor-Id': visitorData,
+          },
+        );
+        final player = jsonDecode(body) as Map<String, dynamic>;
+        final seconds = int.tryParse(
+          ((player['videoDetails'] as Map?)?['lengthSeconds'] as String?) ?? '',
+        );
+        if (seconds != null && seconds > 0) return seconds * 1000;
+      } catch (_) {}
+    }
+    return null;
   }
 
   Future<String> _channelImageForId(String channelId) async {
@@ -473,6 +548,13 @@ class YouTubeResolver {
       }
     }
     if (streams.isNotEmpty) {
+      // Prefer HLS because current direct Googlevideo URLs are often rejected
+      // with 403 unless a proof token is attached. Direct streams remain
+      // candidates if HLS fails.
+      streams.sort((a, b) {
+        if (a.isHls != b.isHls) return a.isHls ? -1 : 1;
+        return 0;
+      });
       _logYouTube(
         'resolved ${streams.length} usable stream(s): '
         '${streams.map((s) => '${s.clientName}${s.extension}').join(', ')}',
@@ -551,6 +633,26 @@ class _InnerTubeClient {
 }
 
 const _innerTubeClients = [
+  // Current yt-dlp releases prefer this JS-less client. It avoids the 403s
+  // returned by the older Android-VR URLs for some otherwise public videos.
+  _InnerTubeClient(
+    name: 'VISIONOS',
+    host: 'www.youtube.com',
+    clientVersion: '1.02',
+    clientCode: '101',
+    context: {
+      'clientName': 'VISIONOS',
+      'clientVersion': '1.02',
+      'deviceMake': 'Apple',
+      'deviceModel': 'RealityDevice17,1',
+      'osName': 'visionOS',
+      'osVersion': '26.5.23O471',
+    },
+    userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) '
+        'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+        'Version/26.0 Safari/605.1.15',
+  ),
   _InnerTubeClient(
     name: 'ANDROID',
     host: 'www.youtube.com',

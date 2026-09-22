@@ -12,6 +12,7 @@ library;
 import 'dart:convert';
 
 import 'downloader.dart';
+import 'eco99.dart';
 import 'rss.dart';
 import 'youtube.dart';
 
@@ -73,6 +74,7 @@ class PodcastResolver {
 
   final Downloader _http;
   final YouTubeResolver youtube;
+  late final Eco99Resolver eco99 = Eco99Resolver(_http);
 
   Future<List<ShowSearchResult>> searchShows(String query) async {
     final uri = Uri.https('itunes.apple.com', '/search', {
@@ -105,13 +107,49 @@ class PodcastResolver {
   }
 
   Future<Feed> fetchFeed(String feedUrl) async {
+    final uri = Uri.tryParse(feedUrl);
+    if (uri != null && isEco99Url(uri)) {
+      final resolved = await eco99.resolve(uri);
+      if (resolved != null) return resolved.feed;
+    }
     final xml = await _http.fetchText(Uri.parse(feedUrl));
     var feed = parseFeed(xml);
     if (feed.episodes.isEmpty && feed.title.isEmpty) {
       throw DownloadFailure('That URL is not a podcast feed');
     }
     feed = await _withYouTubeChannelMetadata(feedUrl, feed);
+    feed = await _withMissingDurations(feed);
     return feed;
+  }
+
+  Future<Feed> _withMissingDurations(Feed feed) async {
+    final episodes = await Future.wait(
+      feed.episodes.map((episode) async {
+        if (episode.durationMs != null ||
+            !episode.audioUrl.toLowerCase().contains('.mp3')) {
+          return episode;
+        }
+        final durationMs = await _http.probeMp3Duration(
+          Uri.parse(episode.audioUrl),
+        );
+        if (durationMs == null || durationMs <= 0) return episode;
+        return FeedEpisode(
+          title: episode.title,
+          audioUrl: episode.audioUrl,
+          publishedAt: episode.publishedAt,
+          durationMs: durationMs,
+          sizeBytes: episode.sizeBytes,
+          imageUrl: episode.imageUrl,
+          description: episode.description,
+        );
+      }),
+    );
+    return Feed(
+      title: feed.title,
+      author: feed.author,
+      imageUrl: feed.imageUrl,
+      episodes: episodes,
+    );
   }
 
   Future<Feed> _withYouTubeChannelMetadata(String feedUrl, Feed feed) async {
@@ -125,9 +163,27 @@ class PodcastResolver {
       return feed;
     }
     final metadata = await youtube.channelMetadataForId(channelId);
-    if (metadata.imageUrl.isEmpty && metadata.durationMsByVideoId.isEmpty) {
-      return feed;
+    final durations = <String, int>{...metadata.durationMsByVideoId};
+    final missingIds = [
+      for (final episode in feed.episodes)
+        if (_youTubeEpisodeId(episode).isNotEmpty &&
+            !durations.containsKey(_youTubeEpisodeId(episode)))
+          _youTubeEpisodeId(episode),
+    ];
+    if (missingIds.isNotEmpty) {
+      final discovered = await Future.wait(
+        missingIds.map(
+          (id) async =>
+              (id: id, durationMs: await youtube.durationForVideo(id)),
+        ),
+      );
+      for (final result in discovered) {
+        if (result.durationMs case final duration? when duration > 0) {
+          durations[result.id] = duration;
+        }
+      }
     }
+    if (metadata.imageUrl.isEmpty && durations.isEmpty) return feed;
     return Feed(
       title: feed.title,
       author: feed.author,
@@ -139,8 +195,7 @@ class PodcastResolver {
             audioUrl: episode.audioUrl,
             publishedAt: episode.publishedAt,
             durationMs:
-                episode.durationMs ??
-                metadata.durationMsByVideoId[_youTubeEpisodeId(episode)],
+                episode.durationMs ?? durations[_youTubeEpisodeId(episode)],
             sizeBytes: episode.sizeBytes,
             imageUrl: episode.imageUrl,
             description: episode.description,
@@ -176,6 +231,17 @@ class PodcastResolver {
       return _resolveSpotify(uri);
     }
 
+    if (isEco99Url(uri)) {
+      final resolved = await eco99.resolve(uri);
+      if (resolved != null) {
+        return ResolvedShow(
+          feedUrl: resolved.feedUrl,
+          feed: resolved.feed,
+          matchedEpisode: resolved.episode,
+        );
+      }
+    }
+
     if (isYouTubeUrl(uri)) {
       return _resolveYouTube(uri);
     }
@@ -187,7 +253,7 @@ class PodcastResolver {
     } on DownloadFailure {
       throw DownloadFailure(
         'Could not read that link. Paste a direct audio URL, an RSS feed, '
-        'a YouTube video/channel, or a Spotify podcast link.',
+        'a YouTube video/channel, an Eco99fm program, or a Spotify podcast link.',
       );
     }
   }
@@ -210,6 +276,7 @@ class PodcastResolver {
       episode ??= FeedEpisode(
         title: 'YouTube video',
         audioUrl: 'yt:$videoId',
+        durationMs: await youtube.durationForVideo(videoId),
         imageUrl: youTubeThumbnailUrl(videoId),
       );
     }

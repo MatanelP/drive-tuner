@@ -14,6 +14,7 @@ import '../data/store.dart';
 import '../domain/models.dart';
 import '../editor/draft_store.dart';
 import '../net/downloader.dart';
+import '../net/eco99.dart';
 import '../net/podcast_resolver.dart';
 import '../net/rss.dart';
 import '../net/youtube.dart';
@@ -369,6 +370,13 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void selectAll() {
+    selectedIds
+      ..clear()
+      ..addAll(tracks.map((track) => track.id));
+    notifyListeners();
+  }
+
   void clearSelection() {
     selectedIds.clear();
     notifyListeners();
@@ -492,6 +500,7 @@ class LibraryController extends ChangeNotifier {
     String album = '',
     String artworkUrl = '',
     int? durationMs,
+    DateTime? originPublishedAt,
     void Function(String message, {required bool isError})? onDone,
   }) async {
     unawaited(system.requestNotificationPermission().catchError((_) {}));
@@ -503,6 +512,17 @@ class LibraryController extends ChangeNotifier {
       detail: 'Starting…',
       onCancel: handle.cancel,
     );
+    for (final existing in tracks) {
+      if (existing.status == TrackStatus.fileMissing ||
+          !File(existing.filePath).existsSync()) {
+        continue;
+      }
+      if (_sameMediaOrigin(existing.originUrl, url)) {
+        activity.finish(task);
+        onDone?.call('Already in library: $label', isError: false);
+        return;
+      }
+    }
     var ext = _extensionFor(url);
     var streamUrl = url;
     var streamTitle = title;
@@ -511,6 +531,8 @@ class LibraryController extends ChangeNotifier {
     var headers = const <String, String>{};
     var isYouTube = false;
     var youtubeStreams = const <YouTubeAudioStream>[];
+    YouTubeResolver? youtubeResolver;
+    String? youtubeVideoId;
     try {
       // `yt:VIDEOID` pseudo-URLs (YouTube episodes) are resolved to a real
       // audio stream just before downloading — stream URLs expire quickly.
@@ -520,6 +542,8 @@ class LibraryController extends ChangeNotifier {
         if (resolver == null) {
           throw DownloadFailure('YouTube support is unavailable');
         }
+        youtubeVideoId = videoId;
+        youtubeResolver = resolver;
         activity.update(task, detail: 'Resolving YouTube stream…');
         youtubeStreams = await resolver.audioStreams(videoId);
         final stream = youtubeStreams.first;
@@ -537,58 +561,78 @@ class LibraryController extends ChangeNotifier {
         durationMs ??= stream.durationMs;
       }
       var path = '$audioDir/${newId()}$ext';
+      var refreshes = 0;
       DownloadFailure? youtubeFailure;
-      final attempts = isYouTube
-          ? youtubeStreams
-          : [
-              YouTubeAudioStream(
-                url: streamUrl,
-                title: streamTitle,
-                author: streamArtist,
-                durationMs: durationMs ?? 0,
-                extension: ext,
-              ),
-            ];
-      for (var i = 0; i < attempts.length; i++) {
-        final attempt = attempts[i];
-        if (isYouTube) {
-          streamUrl = attempt.url;
-          ext = attempt.extension;
-          headers = _headersForYouTubeStream(attempt);
-          path = '$audioDir/${newId()}$ext';
-          debugPrint(
-            'DriveTuner YouTube download attempt ${i + 1}/${attempts.length}: '
-            '${attempt.clientName} ${attempt.extension}',
-          );
-          activity.update(
-            task,
-            detail: attempts.length == 1
-                ? 'Downloading audio…'
-                : 'Downloading audio (${i + 1}/${attempts.length})…',
-          );
-        }
-        try {
-          final uri = Uri.parse(streamUrl);
-          void progress(double fraction, int received, int? total) {
+      while (true) {
+        youtubeFailure = null;
+        final attempts = isYouTube
+            ? youtubeStreams
+            : [
+                YouTubeAudioStream(
+                  url: streamUrl,
+                  title: streamTitle,
+                  author: streamArtist,
+                  durationMs: durationMs ?? 0,
+                  extension: ext,
+                ),
+              ];
+        for (var i = 0; i < attempts.length; i++) {
+          final attempt = attempts[i];
+          if (isYouTube) {
+            streamUrl = attempt.url;
+            ext = attempt.extension;
+            headers = _headersForYouTubeStream(attempt);
+            path = '$audioDir/${newId()}$ext';
+            debugPrint(
+              'DriveTuner YouTube download attempt ${i + 1}/${attempts.length}: '
+              '${attempt.clientName} ${attempt.extension}',
+            );
             activity.update(
               task,
-              progress: fraction,
-              detail: total == null
-                  ? _mb(received)
-                  : '${_mb(received)} of ${_mb(total)}',
+              detail: attempts.length == 1
+                  ? 'Downloading audio…'
+                  : 'Downloading audio (${i + 1}/${attempts.length})…',
             );
           }
-
-          if (isYouTube) {
-            if (attempt.isHls) {
-              await downloader.downloadHls(
-                uri,
-                path,
-                handle: handle,
-                headers: headers,
-                onProgress: progress,
+          try {
+            final uri = Uri.parse(streamUrl);
+            void progress(double fraction, int received, int? total) {
+              activity.update(
+                task,
+                progress: fraction,
+                detail: total == null
+                    ? _mb(received)
+                    : '${_mb(received)} of ${_mb(total)}',
               );
-            } else if (attempt.mayRequirePoToken) {
+            }
+
+            if (isYouTube) {
+              if (attempt.isHls) {
+                await downloader.downloadHls(
+                  uri,
+                  path,
+                  handle: handle,
+                  headers: headers,
+                  onProgress: progress,
+                );
+              } else if (attempt.mayRequirePoToken) {
+                await downloader.download(
+                  uri,
+                  path,
+                  handle: handle,
+                  headers: headers,
+                  onProgress: progress,
+                );
+              } else {
+                await downloader.downloadInChunks(
+                  uri,
+                  path,
+                  handle: handle,
+                  headers: headers,
+                  onProgress: progress,
+                );
+              }
+            } else {
               await downloader.download(
                 uri,
                 path,
@@ -596,52 +640,57 @@ class LibraryController extends ChangeNotifier {
                 headers: headers,
                 onProgress: progress,
               );
-            } else {
-              await downloader.downloadInChunks(
-                uri,
-                path,
-                handle: handle,
-                headers: headers,
-                onProgress: progress,
+            }
+            youtubeFailure = null;
+            break;
+          } on DownloadFailure catch (e) {
+            if (isYouTube) {
+              debugPrint(
+                'DriveTuner YouTube download attempt ${i + 1} failed: '
+                '${e.message}',
               );
             }
-          } else {
-            await downloader.download(
-              uri,
-              path,
-              handle: handle,
-              headers: headers,
-              onProgress: progress,
-            );
-          }
-          youtubeFailure = null;
-          break;
-        } on DownloadFailure catch (e) {
-          if (isYouTube) {
-            debugPrint(
-              'DriveTuner YouTube download attempt ${i + 1} failed: '
-              '${e.message}',
-            );
-          }
-          if (!isYouTube || i == attempts.length - 1) {
-            if (isYouTube &&
-                attempt.mayRequirePoToken &&
-                e.message.contains('403')) {
-              throw DownloadFailure(
-                'YouTube rejected this stream with 403. This video appears '
-                'to require YouTube proof-token access or bot verification.',
-              );
+            if (!isYouTube || i == attempts.length - 1) {
+              if (isYouTube &&
+                  attempt.mayRequirePoToken &&
+                  e.message.contains('403')) {
+                throw DownloadFailure(
+                  'YouTube rejected this stream with 403. This video appears '
+                  'to require YouTube proof-token access or bot verification.',
+                );
+              }
+              youtubeFailure = e;
+              break;
             }
-            rethrow;
+            youtubeFailure = e;
+            activity.update(
+              task,
+              detail: 'Stream ${i + 1} failed (${e.message}); trying another…',
+            );
           }
-          youtubeFailure = e;
-          activity.update(
-            task,
-            detail: 'Stream ${i + 1} failed (${e.message}); trying another…',
-          );
         }
+        if (youtubeFailure == null) break;
+        if (!isYouTube || refreshes >= 2) {
+          if (isYouTube && youtubeFailure.message.contains('403')) {
+            throw DownloadFailure(
+              'YouTube rejected every available audio stream (403). '
+              'This video requires YouTube proof-token or sign-in access.',
+            );
+          }
+          throw youtubeFailure;
+        }
+        refreshes++;
+        activity.update(
+          task,
+          detail: 'Refreshing YouTube stream URLs ($refreshes/2)…',
+        );
+        final resolver = youtubeResolver;
+        final videoId = youtubeVideoId;
+        if (resolver == null || videoId == null) {
+          throw DownloadFailure('YouTube support is unavailable');
+        }
+        youtubeStreams = await resolver.audioStreams(videoId);
       }
-      if (youtubeFailure != null) throw youtubeFailure;
       final meta = await _safeMetadata(path);
       final tags = await _safeTags(path);
       await _add(
@@ -676,6 +725,7 @@ class LibraryController extends ChangeNotifier {
           durationMs: meta.durationMs > 0 ? meta.durationMs : (durationMs ?? 0),
           sizeBytes: await File(path).length(),
           originUrl: url,
+          originPublishedAt: originPublishedAt,
           addedAt: DateTime.now(),
         ),
       );
@@ -1826,6 +1876,30 @@ class PodcastsController extends ChangeNotifier {
   final Map<String, Feed> feeds = {}; // feedUrl -> latest fetched feed
   final Set<String> refreshing = {};
   final Set<String> downloadingEpisodeUrls = {};
+  final Set<String> selectedFeedUrls = {};
+
+  List<PodcastShow> get selectedShows =>
+      shows.where((show) => selectedFeedUrls.contains(show.feedUrl)).toList();
+
+  void toggleShowSelection(String feedUrl) {
+    selectedFeedUrls.contains(feedUrl)
+        ? selectedFeedUrls.remove(feedUrl)
+        : selectedFeedUrls.add(feedUrl);
+    notifyListeners();
+  }
+
+  void clearShowSelection() {
+    if (selectedFeedUrls.isEmpty) return;
+    selectedFeedUrls.clear();
+    notifyListeners();
+  }
+
+  void selectAllShows() {
+    selectedFeedUrls
+      ..clear()
+      ..addAll(shows.map((show) => show.feedUrl));
+    notifyListeners();
+  }
 
   Future<void> load() async {
     final raw = await store.read('podcasts');
@@ -1845,6 +1919,7 @@ class PodcastsController extends ChangeNotifier {
         }
       }
     }
+    await _repairEco99Sources();
     _reconcileDownloadedEpisodes(save: false);
     notifyListeners();
     if (repairedDuplicates) await _save();
@@ -1852,6 +1927,29 @@ class PodcastsController extends ChangeNotifier {
 
   Future<void> _save() =>
       store.write('podcasts', [for (final s in shows) s.toJson()]);
+
+  Future<void> _repairEco99Sources() async {
+    for (final original in List<PodcastShow>.of(shows)) {
+      final uri = Uri.tryParse(original.feedUrl);
+      if (uri == null || !isEco99Url(uri)) continue;
+      final canonical = await resolver.eco99.canonicalFeedUrl(uri);
+      if (canonical == null || canonical == original.feedUrl) continue;
+      final repaired = original.copyWith(feedUrl: canonical);
+      final oldIndex = shows.indexOf(original);
+      final duplicateIndex = shows.indexWhere(
+        (show) => show != original && _samePodcastSource(show, repaired),
+      );
+      if (duplicateIndex >= 0) {
+        shows[duplicateIndex] = _mergePodcastShows(
+          shows[duplicateIndex],
+          repaired,
+        );
+        shows.removeAt(oldIndex);
+      } else if (oldIndex >= 0) {
+        shows[oldIndex] = repaired;
+      }
+    }
+  }
 
   bool isFavorite(String feedUrl) => shows.any(
     (show) => _sourceUrlKey(show.feedUrl) == _sourceUrlKey(feedUrl),
@@ -1880,7 +1978,7 @@ class PodcastsController extends ChangeNotifier {
     if (existingIndex >= 0) {
       final existing = _mergePodcastShows(shows[existingIndex], candidate);
       shows[existingIndex] = existing;
-      feeds[existing.feedUrl] = feed;
+      feeds[existing.feedUrl] = _mergeFeeds(feeds[existing.feedUrl], feed);
       notifyListeners();
       await _save();
       return existing;
@@ -1898,6 +1996,18 @@ class PodcastsController extends ChangeNotifier {
       feeds.remove(duplicate.feedUrl);
     }
     shows.removeWhere((saved) => _samePodcastSource(saved, show));
+    notifyListeners();
+    await _save();
+  }
+
+  Future<void> removeShows(Iterable<PodcastShow> selected) async {
+    final urls = selected.map((show) => show.feedUrl).toSet();
+    if (urls.isEmpty) return;
+    for (final url in urls) {
+      feeds.remove(url);
+      selectedFeedUrls.remove(url);
+    }
+    shows.removeWhere((show) => urls.contains(show.feedUrl));
     notifyListeners();
     await _save();
   }
@@ -1955,7 +2065,9 @@ class PodcastsController extends ChangeNotifier {
       if (episodeTitle.isNotEmpty &&
           _mediaIdentityText(track.title) == episodeTitle &&
           showName.isNotEmpty &&
-          _mediaIdentityText(track.artist) == showName) {
+          _mediaIdentityText(track.artist) == showName &&
+          _sameTrackDuration(track.durationMs, episode.durationMs) &&
+          _sameEpisodeDate(track.originPublishedAt, episode.publishedAt)) {
         return track;
       }
     }
@@ -2019,6 +2131,7 @@ class PodcastsController extends ChangeNotifier {
       album: show.author.isEmpty ? 'Podcast' : show.author,
       artworkUrl: episode.imageUrl.isEmpty ? show.artworkUrl : episode.imageUrl,
       durationMs: episode.durationMs,
+      originPublishedAt: episode.publishedAt,
       onDone: (message, {required bool isError}) {
         if (!isError) {
           final index = shows.indexWhere((s) => s.feedUrl == show.feedUrl);
@@ -2068,6 +2181,18 @@ bool _sameMediaOrigin(String? left, String right) {
   return leftYouTubeId != null && leftYouTubeId == _youTubeOriginId(right);
 }
 
+bool _sameTrackDuration(int trackMs, int? episodeMs) {
+  if (trackMs <= 0 || episodeMs == null || episodeMs <= 0) return false;
+  // Metadata readers can differ by a few milliseconds at the final frame.
+  return (trackMs - episodeMs).abs() <= 2000;
+}
+
+bool _sameEpisodeDate(DateTime? trackDate, DateTime? episodeDate) {
+  if (trackDate == null || episodeDate == null) return false;
+  return trackDate.toUtc().difference(episodeDate.toUtc()).abs() <=
+      const Duration(minutes: 2);
+}
+
 bool _sameStringSet(Set<String> left, Set<String> right) =>
     left.length == right.length && left.containsAll(right);
 
@@ -2111,11 +2236,23 @@ bool _isYouTubeSource(String value) {
 
 bool _samePodcastSource(PodcastShow left, PodcastShow right) {
   if (_sourceUrlKey(left.feedUrl) == _sourceUrlKey(right.feedUrl)) return true;
+  if (_isEco99Source(left) && _isEco99Source(right)) {
+    // Eco99 exposes the same channel through program pages, playlists,
+    // short links, and category feeds. Keep those variants in one source so
+    // episodes discovered through one URL do not create duplicate cards.
+    return true;
+  }
   return _isYouTubeSource(left.feedUrl) &&
       _isYouTubeSource(right.feedUrl) &&
       _mediaIdentityText(left.name).isNotEmpty &&
       _mediaIdentityText(left.name) == _mediaIdentityText(right.name) &&
       _mediaIdentityText(left.author) == _mediaIdentityText(right.author);
+}
+
+bool _isEco99Source(PodcastShow show) {
+  final author = show.author.toLowerCase().replaceAll(' ', '');
+  final host = Uri.tryParse(show.feedUrl)?.host.toLowerCase() ?? '';
+  return author.contains('eco99fm') || host.contains('eco99fm');
 }
 
 PodcastShow _mergePodcastShows(PodcastShow preferred, PodcastShow duplicate) {
@@ -2138,6 +2275,29 @@ PodcastShow _mergePodcastShows(PodcastShow preferred, PodcastShow duplicate) {
       ...preferred.downloadedEpisodeUrls,
       ...duplicate.downloadedEpisodeUrls,
     },
+  );
+}
+
+Feed _mergeFeeds(Feed? existing, Feed incoming) {
+  if (existing == null) return incoming;
+  final episodesByUrl = <String, FeedEpisode>{
+    for (final episode in existing.episodes) episode.audioUrl: episode,
+    for (final episode in incoming.episodes) episode.audioUrl: episode,
+  };
+  final episodes = episodesByUrl.values.toList()
+    ..sort((left, right) {
+      final leftDate = left.publishedAt;
+      final rightDate = right.publishedAt;
+      if (leftDate == null && rightDate == null) return 0;
+      if (leftDate == null) return 1;
+      if (rightDate == null) return -1;
+      return rightDate.compareTo(leftDate);
+    });
+  return Feed(
+    title: existing.title.isEmpty ? incoming.title : existing.title,
+    author: existing.author.isEmpty ? incoming.author : existing.author,
+    imageUrl: existing.imageUrl.isEmpty ? incoming.imageUrl : existing.imageUrl,
+    episodes: episodes,
   );
 }
 

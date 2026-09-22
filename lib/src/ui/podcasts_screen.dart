@@ -4,6 +4,7 @@ import '../controllers/controllers.dart';
 import '../core/formats.dart';
 import '../domain/models.dart';
 import '../net/downloader.dart';
+import '../net/eco99.dart';
 import '../net/podcast_resolver.dart';
 import '../net/rss.dart';
 import '../net/youtube.dart';
@@ -48,7 +49,7 @@ class SourceListPane extends StatelessWidget {
                 icon: Icons.source_outlined,
                 title: 'No sources yet',
                 message:
-                    'Add podcast feeds, Spotify podcast links, YouTube channels, or a YouTube video link. Videos download as MP3 and the channel is saved as a source.',
+                    'Add podcast feeds, Spotify links, YouTube channels, or Eco99fm program links. Shared program links start downloading immediately.',
                 actions: [
                   FilledButton.icon(
                     onPressed: () => showAddSourceSheet(context),
@@ -78,15 +79,28 @@ class _ShowCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final services = AppScope.of(context);
     final theme = Theme.of(context);
+    final selecting = services.podcasts.selectedFeedUrls.isNotEmpty;
+    final selected = services.podcasts.selectedFeedUrls.contains(show.feedUrl);
     final fresh = services.podcasts.newEpisodeCount(show);
     return Card(
+      color: selected ? theme.accent.withValues(alpha: 0.10) : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(Tokens.radius),
+        side: BorderSide(
+          color: selected ? theme.accent : theme.hairline,
+          width: selected ? 1.5 : 1,
+        ),
+      ),
       child: InkWell(
         borderRadius: BorderRadius.circular(Tokens.radius),
-        onTap: () => Navigator.of(context).push(
-          MaterialPageRoute<void>(
-            builder: (_) => ShowScreen(feedUrl: show.feedUrl),
-          ),
-        ),
+        onTap: selecting
+            ? () => services.podcasts.toggleShowSelection(show.feedUrl)
+            : () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => ShowScreen(feedUrl: show.feedUrl),
+                ),
+              ),
+        onLongPress: () => services.podcasts.toggleShowSelection(show.feedUrl),
         child: Padding(
           padding: const EdgeInsets.all(14),
           child: Row(
@@ -120,6 +134,16 @@ class _ShowCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (selecting)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 8),
+                  child: Icon(
+                    selected
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    color: selected ? theme.accent : theme.inkMuted,
+                  ),
+                ),
               if (fresh > 0)
                 Container(
                   margin: const EdgeInsetsDirectional.only(start: 8),
@@ -140,7 +164,7 @@ class _ShowCard extends StatelessWidget {
                     ),
                   ),
                 ),
-              Icon(Icons.chevron_right, color: theme.inkMuted),
+              if (!selecting) Icon(Icons.chevron_right, color: theme.inkMuted),
             ],
           ),
         ),
@@ -468,6 +492,7 @@ enum _SourceSearchType {
   all('All sources', 'sources', Icons.travel_explore),
   podcast('Podcasts / RSS', 'podcasts', Icons.podcasts_outlined),
   youtube('YouTube', 'YouTube channels', Icons.smart_display_outlined),
+  eco99('Eco99fm', 'Eco99fm program links', Icons.radio_outlined),
   spotify('Spotify', 'Spotify links', Icons.music_note_outlined);
 
   const _SourceSearchType(this.label, this.emptyName, this.icon);
@@ -511,19 +536,20 @@ class _AddShowSheetState extends State<_AddShowSheet> {
           case ResolvedShow(:final feedUrl, :final feed, :final matchedEpisode):
             final show = await services.podcasts.addShow(feedUrl, feed);
             if (!mounted) return;
+            final messenger = ScaffoldMessenger.of(context);
+            final theme = Theme.of(context);
             Navigator.pop(context);
             if (matchedEpisode != null) {
-              showSnack(
-                context,
+              showSnackOn(
+                messenger,
+                theme,
                 'Added "${feed.title}" and started downloading "${matchedEpisode.title}"',
               );
               services.podcasts.downloadEpisode(
                 show,
                 matchedEpisode,
                 onDone: (message, {required bool isError}) {
-                  if (context.mounted) {
-                    showSnack(context, message, isError: isError);
-                  }
+                  showSnackOn(messenger, theme, message, isError: isError);
                 },
               );
             } else {
@@ -581,6 +607,11 @@ class _AddShowSheetState extends State<_AddShowSheet> {
           throw DownloadFailure('Paste a YouTube channel or video link');
         }
         return services.podcasts.resolver.resolve(input);
+      case _SourceSearchType.eco99:
+        if (uri == null || !isEco99Url(uri)) {
+          throw DownloadFailure('Paste an Eco99fm program or playlist link');
+        }
+        return services.podcasts.resolver.resolve(input);
       case _SourceSearchType.spotify:
         if (uri == null || !uri.host.contains('spotify.com')) {
           throw DownloadFailure('Paste a Spotify show or episode link');
@@ -600,6 +631,10 @@ class _AddShowSheetState extends State<_AddShowSheet> {
         return resolver.searchShows(input);
       case _SourceSearchType.youtube:
         return resolver.searchYouTubeChannels(input);
+      case _SourceSearchType.eco99:
+        throw DownloadFailure(
+          'Eco99fm search needs a program or playlist link',
+        );
       case _SourceSearchType.spotify:
         throw DownloadFailure(
           'Spotify search needs a Spotify show or episode link',

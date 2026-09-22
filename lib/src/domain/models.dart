@@ -21,6 +21,7 @@ class Track {
     this.durationMs = 0,
     this.sizeBytes = 0,
     this.originUrl,
+    this.originPublishedAt,
     this.status = TrackStatus.fresh,
     this.addedAt,
   });
@@ -41,6 +42,7 @@ class Track {
   final int durationMs;
   final int sizeBytes;
   final String? originUrl;
+  final DateTime? originPublishedAt;
   final TrackStatus status;
   final DateTime? addedAt;
 
@@ -79,6 +81,7 @@ class Track {
     durationMs: durationMs ?? this.durationMs,
     sizeBytes: sizeBytes ?? this.sizeBytes,
     originUrl: originUrl,
+    originPublishedAt: originPublishedAt,
     status: status ?? this.status,
     addedAt: addedAt,
   );
@@ -100,6 +103,7 @@ class Track {
     'durationMs': durationMs,
     'sizeBytes': sizeBytes,
     'originUrl': originUrl,
+    'originPublishedAt': originPublishedAt?.toIso8601String(),
     'status': status.name,
     'addedAt': addedAt?.toIso8601String(),
   };
@@ -121,6 +125,9 @@ class Track {
     durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
     sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
     originUrl: json['originUrl'] as String?,
+    originPublishedAt: DateTime.tryParse(
+      (json['originPublishedAt'] as String?) ?? '',
+    ),
     status: TrackStatus.values.asNameMap()[json['status']] ?? TrackStatus.fresh,
     addedAt: DateTime.tryParse((json['addedAt'] as String?) ?? ''),
   );
@@ -144,13 +151,14 @@ class PodcastShow {
   final Set<String> downloadedEpisodeUrls;
 
   PodcastShow copyWith({
+    String? feedUrl,
     String? name,
     String? author,
     String? artworkUrl,
     DateTime? lastSeenEpisodeDate,
     Set<String>? downloadedEpisodeUrls,
   }) => PodcastShow(
-    feedUrl: feedUrl,
+    feedUrl: feedUrl ?? this.feedUrl,
     name: name ?? this.name,
     author: author ?? this.author,
     artworkUrl: artworkUrl ?? this.artworkUrl,
