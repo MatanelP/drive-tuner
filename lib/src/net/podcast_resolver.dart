@@ -31,6 +31,7 @@ class ResolvedShow extends ResolvedInput {
     required this.feedUrl,
     required this.feed,
     this.matchedEpisode,
+    this.sourceLabel = 'Podcast',
   });
 
   final String feedUrl;
@@ -38,6 +39,7 @@ class ResolvedShow extends ResolvedInput {
 
   /// Set when the input pointed at a specific episode.
   final FeedEpisode? matchedEpisode;
+  final String sourceLabel;
 }
 
 class ShowSearchResult {
@@ -238,6 +240,7 @@ class PodcastResolver {
           feedUrl: resolved.feedUrl,
           feed: resolved.feed,
           matchedEpisode: resolved.episode,
+          sourceLabel: 'Eco99fm',
         );
       }
     }
@@ -249,7 +252,7 @@ class PodcastResolver {
     // Try as an RSS feed.
     try {
       final feed = await fetchFeed(raw);
-      return ResolvedShow(feedUrl: raw, feed: feed);
+      return ResolvedShow(feedUrl: raw, feed: feed, sourceLabel: 'Podcast');
     } on DownloadFailure {
       throw DownloadFailure(
         'Could not read that link. Paste a direct audio URL, an RSS feed, '
@@ -280,7 +283,12 @@ class PodcastResolver {
         imageUrl: youTubeThumbnailUrl(videoId),
       );
     }
-    return ResolvedShow(feedUrl: feedUrl, feed: feed, matchedEpisode: episode);
+    return ResolvedShow(
+      feedUrl: feedUrl,
+      feed: feed,
+      matchedEpisode: episode,
+      sourceLabel: 'YouTube',
+    );
   }
 
   Future<ResolvedShow> _resolveSpotify(Uri uri) async {
@@ -326,7 +334,11 @@ class PodcastResolver {
         try {
           final feed = await fetchFeed(show.feedUrl);
           if (isShow) {
-            return ResolvedShow(feedUrl: show.feedUrl, feed: feed);
+            return ResolvedShow(
+              feedUrl: show.feedUrl,
+              feed: feed,
+              sourceLabel: 'Spotify',
+            );
           }
           final match = matchEpisode(feed, title);
           if (match != null) {
@@ -334,6 +346,7 @@ class PodcastResolver {
               feedUrl: show.feedUrl,
               feed: feed,
               matchedEpisode: match,
+              sourceLabel: 'Spotify',
             );
           }
         } catch (_) {

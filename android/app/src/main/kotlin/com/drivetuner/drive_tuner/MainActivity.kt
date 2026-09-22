@@ -209,7 +209,14 @@ class MainActivity : FlutterActivity() {
                 pendingAudioPick = result
                 startActivityForResult(
                     Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        type = "audio/*"
+                        // Video containers can carry an audio track. They are
+                        // converted to MP3 by the existing MediaEngine after
+                        // the document is copied into app storage.
+                        type = "*/*"
+                        putExtra(
+                            Intent.EXTRA_MIME_TYPES,
+                            arrayOf("audio/*", "video/*"),
+                        )
                         addCategory(Intent.CATEGORY_OPENABLE)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     },

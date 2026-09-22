@@ -21,6 +21,7 @@ class Track {
     this.durationMs = 0,
     this.sizeBytes = 0,
     this.originUrl,
+    this.originLabel = '',
     this.originPublishedAt,
     this.status = TrackStatus.fresh,
     this.addedAt,
@@ -42,6 +43,7 @@ class Track {
   final int durationMs;
   final int sizeBytes;
   final String? originUrl;
+  final String originLabel;
   final DateTime? originPublishedAt;
   final TrackStatus status;
   final DateTime? addedAt;
@@ -63,6 +65,7 @@ class Track {
     String? comment,
     int? durationMs,
     int? sizeBytes,
+    String? originLabel,
     TrackStatus? status,
   }) => Track(
     id: id,
@@ -81,6 +84,7 @@ class Track {
     durationMs: durationMs ?? this.durationMs,
     sizeBytes: sizeBytes ?? this.sizeBytes,
     originUrl: originUrl,
+    originLabel: originLabel ?? this.originLabel,
     originPublishedAt: originPublishedAt,
     status: status ?? this.status,
     addedAt: addedAt,
@@ -103,6 +107,7 @@ class Track {
     'durationMs': durationMs,
     'sizeBytes': sizeBytes,
     'originUrl': originUrl,
+    'originLabel': originLabel,
     'originPublishedAt': originPublishedAt?.toIso8601String(),
     'status': status.name,
     'addedAt': addedAt?.toIso8601String(),
@@ -125,6 +130,7 @@ class Track {
     durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
     sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
     originUrl: json['originUrl'] as String?,
+    originLabel: (json['originLabel'] as String?) ?? '',
     originPublishedAt: DateTime.tryParse(
       (json['originPublishedAt'] as String?) ?? '',
     ),
@@ -139,6 +145,7 @@ class PodcastShow {
     required this.name,
     this.author = '',
     this.artworkUrl = '',
+    this.sourceLabel = 'Podcast',
     this.lastSeenEpisodeDate,
     this.downloadedEpisodeUrls = const {},
   });
@@ -147,6 +154,7 @@ class PodcastShow {
   final String name;
   final String author;
   final String artworkUrl;
+  final String sourceLabel;
   final DateTime? lastSeenEpisodeDate;
   final Set<String> downloadedEpisodeUrls;
 
@@ -155,6 +163,7 @@ class PodcastShow {
     String? name,
     String? author,
     String? artworkUrl,
+    String? sourceLabel,
     DateTime? lastSeenEpisodeDate,
     Set<String>? downloadedEpisodeUrls,
   }) => PodcastShow(
@@ -162,6 +171,7 @@ class PodcastShow {
     name: name ?? this.name,
     author: author ?? this.author,
     artworkUrl: artworkUrl ?? this.artworkUrl,
+    sourceLabel: sourceLabel ?? this.sourceLabel,
     lastSeenEpisodeDate: lastSeenEpisodeDate ?? this.lastSeenEpisodeDate,
     downloadedEpisodeUrls: downloadedEpisodeUrls ?? this.downloadedEpisodeUrls,
   );
@@ -171,6 +181,7 @@ class PodcastShow {
     'name': name,
     'author': author,
     'artworkUrl': artworkUrl,
+    'sourceLabel': sourceLabel,
     'lastSeenEpisodeDate': lastSeenEpisodeDate?.toIso8601String(),
     'downloadedEpisodeUrls': downloadedEpisodeUrls.toList(),
   };
@@ -180,6 +191,7 @@ class PodcastShow {
     name: (json['name'] as String?) ?? '',
     author: (json['author'] as String?) ?? '',
     artworkUrl: (json['artworkUrl'] as String?) ?? '',
+    sourceLabel: (json['sourceLabel'] as String?) ?? 'Podcast',
     lastSeenEpisodeDate: DateTime.tryParse(
       (json['lastSeenEpisodeDate'] as String?) ?? '',
     ),

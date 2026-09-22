@@ -75,6 +75,15 @@ class _ShowCard extends StatelessWidget {
 
   final PodcastShow show;
 
+  String get originLabel {
+    if (show.sourceLabel != 'Podcast') return show.sourceLabel;
+    final host = Uri.tryParse(show.feedUrl)?.host.toLowerCase() ?? '';
+    if (host.contains('youtube')) return 'YouTube';
+    if (host.contains('spotify')) return 'Spotify';
+    if (host.contains('eco99fm')) return 'Eco99fm';
+    return 'Podcast';
+  }
+
   @override
   Widget build(BuildContext context) {
     final services = AppScope.of(context);
@@ -128,6 +137,7 @@ class _ShowCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     MetaText([
+                      originLabel,
                       show.author,
                       '${services.podcasts.downloadedEpisodeCount(show)} saved',
                     ]),
@@ -533,8 +543,17 @@ class _AddShowSheetState extends State<_AddShowSheet> {
         final resolved = await _resolveTypedLink(input);
         if (!mounted) return;
         switch (resolved) {
-          case ResolvedShow(:final feedUrl, :final feed, :final matchedEpisode):
-            final show = await services.podcasts.addShow(feedUrl, feed);
+          case ResolvedShow(
+            :final feedUrl,
+            :final feed,
+            :final matchedEpisode,
+            :final sourceLabel,
+          ):
+            final show = await services.podcasts.addShow(
+              feedUrl,
+              feed,
+              sourceLabel: sourceLabel,
+            );
             if (!mounted) return;
             final messenger = ScaffoldMessenger.of(context);
             final theme = Theme.of(context);
@@ -601,7 +620,7 @@ class _AddShowSheetState extends State<_AddShowSheet> {
           throw DownloadFailure('Paste an RSS podcast feed link');
         }
         final feed = await services.podcasts.resolver.fetchFeed(raw);
-        return ResolvedShow(feedUrl: raw, feed: feed);
+        return ResolvedShow(feedUrl: raw, feed: feed, sourceLabel: 'Podcast');
       case _SourceSearchType.youtube:
         if (uri == null || !isYouTubeUrl(uri)) {
           throw DownloadFailure('Paste a YouTube channel or video link');
@@ -648,7 +667,11 @@ class _AddShowSheetState extends State<_AddShowSheet> {
     try {
       final feed = await services.podcasts.resolver.fetchFeed(result.feedUrl);
       if (!mounted) return;
-      await services.podcasts.addShow(result.feedUrl, feed);
+      await services.podcasts.addShow(
+        result.feedUrl,
+        feed,
+        sourceLabel: result.sourceLabel,
+      );
       if (!mounted) return;
       Navigator.pop(context);
       showSnack(context, 'Added "${result.name}" to your sources');

@@ -576,6 +576,27 @@ void main() {
     expect(persisted, hasLength(1));
   });
 
+  testWidgets('Spotify and Eco99 sources remain independent', (tester) async {
+    await init(tester);
+    const ecoFeed = 'https://eco99fm.maariv.co.il/category/41389';
+    const spotifyFeed = 'https://feeds.example.com/eco99-boker.xml';
+    final feed = Feed(
+      title: 'Boker Hadash',
+      author: 'eco99fm',
+      episodes: const [],
+    );
+
+    final eco = (await tester.runAsync(
+      () => services.podcasts.addShow(ecoFeed, feed),
+    ))!;
+    await tester.runAsync(() => services.podcasts.addShow(spotifyFeed, feed));
+
+    expect(services.podcasts.shows, hasLength(2));
+    await tester.runAsync(() => services.podcasts.removeShow(eco));
+    expect(services.podcasts.shows, hasLength(1));
+    expect(services.podcasts.shows.single.feedUrl, spotifyFeed);
+  });
+
   testWidgets('drive browser lists and deletes files', (tester) async {
     await init(tester);
     saf.drive = UsbDriveInfo(

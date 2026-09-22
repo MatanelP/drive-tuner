@@ -12,6 +12,40 @@ import 'shell.dart';
 import 'audio_editor.dart';
 import 'widgets.dart';
 
+String _trackOriginLabel(Track track) {
+  if (track.originLabel.isNotEmpty) return track.originLabel;
+  final value = track.originUrl;
+  if (value == null || value.isEmpty) return 'Local file';
+  if (value.startsWith('yt:')) return 'YouTube';
+  final host = Uri.tryParse(value)?.host.toLowerCase() ?? '';
+  if (host.contains('youtube.com') || host == 'youtu.be') return 'YouTube';
+  if (host.contains('spotify.com')) return 'Spotify';
+  if (host.contains('eco99fm') ||
+      host.contains('99fm') ||
+      host.contains('mediacast')) {
+    return 'Eco99fm';
+  }
+  return 'Direct link';
+}
+
+class _OriginLine extends StatelessWidget {
+  const _OriginLine({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 11, color: Theme.of(context).inkMuted),
+      ),
+    ],
+  );
+}
+
 enum _MediaView { tracks, sources }
 
 class LibraryScreen extends StatefulWidget {
@@ -293,6 +327,8 @@ class TrackCard extends StatelessWidget {
                             color: theme.ink,
                           ),
                         ),
+                        const SizedBox(height: 2),
+                        _OriginLine(label: _trackOriginLabel(track)),
                         const SizedBox(height: 3),
                         Row(
                           children: [
@@ -670,7 +706,7 @@ class _ImportSheetState extends State<_ImportSheet> {
                       }
                     },
               icon: const Icon(Icons.folder_open_outlined),
-              label: const Text('Import files from this phone'),
+              label: const Text('Import audio or video from this phone'),
             ),
           ),
         ],

@@ -408,23 +408,43 @@ class LibraryController extends ChangeNotifier {
     for (var i = 0; i < docs.length; i++) {
       final doc = docs[i];
       activity.update(task, progress: i / docs.length, detail: doc.name);
+      String? sourcePath;
+      String? outputPath;
       try {
         final ext = doc.name.contains('.')
             ? doc.name.split('.').last.toLowerCase()
             : 'mp3';
-        final path = '$audioDir/${newId()}.$ext';
-        await saf.copyDocumentToFile(doc.uri, path);
-        final meta = await _safeMetadata(path);
+        final id = newId();
+        final isMp3 = ext == 'mp3';
+        sourcePath = '$audioDir/.import-$id.$ext';
+        outputPath = isMp3 ? '$audioDir/$id.mp3' : '$audioDir/$id.mp3';
+        await saf.copyDocumentToFile(doc.uri, sourcePath);
+        final meta = await _safeMetadata(sourcePath);
         if (meta.durationMs <= 0) {
-          await File(path).delete();
+          await File(sourcePath).delete();
           failures++;
           continue;
         }
-        final tags = await _safeTags(path);
+        final tags = await _safeTags(sourcePath);
+        if (isMp3) {
+          await File(sourcePath).rename(outputPath);
+        } else {
+          activity.update(task, detail: 'Converting ${doc.name} to MP3');
+          await media.transcodeToMp3(
+            sourcePath,
+            outputPath,
+            bitrateKbps: 192,
+            endMs: meta.durationMs,
+            onProgress: (fraction) =>
+                activity.update(task, progress: (i + fraction) / docs.length),
+          );
+          await File(sourcePath).delete();
+        }
+        final outputMeta = await _safeMetadata(outputPath);
         await _add(
           Track(
             id: newId(),
-            filePath: path,
+            filePath: outputPath,
             title: meta.title.isNotEmpty
                 ? meta.title
                 : tags.title.isNotEmpty
@@ -439,12 +459,22 @@ class LibraryController extends ChangeNotifier {
             genre: tags.genre,
             year: tags.year,
             comment: tags.comment,
-            durationMs: meta.durationMs,
-            sizeBytes: await File(path).length(),
+            durationMs: outputMeta.durationMs > 0
+                ? outputMeta.durationMs
+                : meta.durationMs,
+            sizeBytes: await File(outputPath).length(),
+            originLabel: 'Local file',
             addedAt: DateTime.now(),
           ),
         );
       } catch (_) {
+        for (final path in [sourcePath, outputPath]) {
+          if (path != null) {
+            try {
+              await File(path).delete();
+            } catch (_) {}
+          }
+        }
         failures++;
       }
     }
@@ -501,6 +531,7 @@ class LibraryController extends ChangeNotifier {
     String artworkUrl = '',
     int? durationMs,
     DateTime? originPublishedAt,
+    String? originLabel,
     void Function(String message, {required bool isError})? onDone,
   }) async {
     unawaited(system.requestNotificationPermission().catchError((_) {}));
@@ -725,6 +756,7 @@ class LibraryController extends ChangeNotifier {
           durationMs: meta.durationMs > 0 ? meta.durationMs : (durationMs ?? 0),
           sizeBytes: await File(path).length(),
           originUrl: url,
+          originLabel: originLabel ?? (isYouTube ? 'YouTube' : 'Direct link'),
           originPublishedAt: originPublishedAt,
           addedAt: DateTime.now(),
         ),
@@ -1964,12 +1996,17 @@ class PodcastsController extends ChangeNotifier {
         .length;
   }
 
-  Future<PodcastShow> addShow(String feedUrl, Feed feed) async {
+  Future<PodcastShow> addShow(
+    String feedUrl,
+    Feed feed, {
+    String sourceLabel = 'Podcast',
+  }) async {
     final candidate = PodcastShow(
       feedUrl: feedUrl,
       name: feed.title,
       author: feed.author,
       artworkUrl: feed.imageUrl,
+      sourceLabel: sourceLabel,
       lastSeenEpisodeDate: feed.episodes.firstOrNull?.publishedAt,
     );
     final existingIndex = shows.indexWhere(
@@ -2131,6 +2168,7 @@ class PodcastsController extends ChangeNotifier {
       album: show.author.isEmpty ? 'Podcast' : show.author,
       artworkUrl: episode.imageUrl.isEmpty ? show.artworkUrl : episode.imageUrl,
       durationMs: episode.durationMs,
+      originLabel: show.sourceLabel,
       originPublishedAt: episode.publishedAt,
       onDone: (message, {required bool isError}) {
         if (!isError) {
@@ -2250,9 +2288,11 @@ bool _samePodcastSource(PodcastShow left, PodcastShow right) {
 }
 
 bool _isEco99Source(PodcastShow show) {
-  final author = show.author.toLowerCase().replaceAll(' ', '');
+  // Source kind comes from the canonical URL, not display metadata. A
+  // Spotify show can legitimately use "eco99fm" as its author and must stay
+  // independent from an Eco99 web source.
   final host = Uri.tryParse(show.feedUrl)?.host.toLowerCase() ?? '';
-  return author.contains('eco99fm') || host.contains('eco99fm');
+  return host == 'eco99fm.maariv.co.il' || host == 'eco99fm.page.link';
 }
 
 PodcastShow _mergePodcastShows(PodcastShow preferred, PodcastShow duplicate) {
@@ -2270,6 +2310,9 @@ PodcastShow _mergePodcastShows(PodcastShow preferred, PodcastShow duplicate) {
     artworkUrl: preferred.artworkUrl.isEmpty
         ? duplicate.artworkUrl
         : preferred.artworkUrl,
+    sourceLabel: preferred.sourceLabel == 'Podcast'
+        ? duplicate.sourceLabel
+        : preferred.sourceLabel,
     lastSeenEpisodeDate: newestSeen,
     downloadedEpisodeUrls: {
       ...preferred.downloadedEpisodeUrls,
@@ -2673,8 +2716,17 @@ class AppServices {
         unawaited(
           library.downloadAudio(url, title: suggestedTitle, onDone: report),
         );
-      case ResolvedShow(:final feedUrl, :final feed, :final matchedEpisode):
-        final show = await podcasts.addShow(feedUrl, feed);
+      case ResolvedShow(
+        :final feedUrl,
+        :final feed,
+        :final matchedEpisode,
+        :final sourceLabel,
+      ):
+        final show = await podcasts.addShow(
+          feedUrl,
+          feed,
+          sourceLabel: sourceLabel,
+        );
         if (matchedEpisode != null) {
           report(
             'Found "${matchedEpisode.title}" — downloading. Source saved.',

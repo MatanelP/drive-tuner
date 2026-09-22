@@ -80,4 +80,28 @@ void main() {
       expect((await readTags(imported.filePath)).artwork, artwork);
     },
   );
+
+  test('video import is converted to an MP3 track', () async {
+    final (services, directory, saf, _) = await buildFakeServices();
+    addTearDown(() async {
+      services.drive.dispose();
+      services.player.dispose();
+      await directory.delete(recursive: true);
+    });
+    saf.pickedAudio.add(
+      const PickedDocument(
+        uri: 'content://video/movie.mkv',
+        name: 'movie.mkv',
+        sizeBytes: 100,
+      ),
+    );
+    saf.documentBytes['content://video/movie.mkv'] = [1, 2, 3];
+
+    expect(await services.library.importPickedFiles(), isNull);
+    final imported = services.library.tracks.single;
+    expect(imported.filePath, endsWith('.mp3'));
+    expect(imported.title, 'Meta title');
+    expect(imported.originLabel, 'Local file');
+    expect(await File(imported.filePath).exists(), isTrue);
+  });
 }
