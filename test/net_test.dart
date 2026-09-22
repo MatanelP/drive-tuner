@@ -237,6 +237,36 @@ void main() {
     expect(streams.last.extension, '.aac');
   });
 
+  test(
+    'YouTube audio candidates keep the original track when dubbed tracks exist',
+    () {
+      final streams = pickAudioStreams({
+        'playabilityStatus': {'status': 'OK'},
+        'videoDetails': {'title': 'Video', 'lengthSeconds': '10'},
+        'streamingData': {
+          'hlsManifestUrl': 'https://example.com/audio.m3u8',
+          'adaptiveFormats': [
+            {
+              'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+              'url': 'https://example.com/dub.m4a',
+              'bitrate': 192000,
+              'audioTrackType': 'DUBBED',
+            },
+            {
+              'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+              'url': 'https://example.com/original.m4a',
+              'bitrate': 128000,
+              'audioTrackType': 'ORIGINAL',
+            },
+          ],
+        },
+      });
+
+      expect(streams.first.url, 'https://example.com/original.m4a');
+      expect(streams.last.isHls, isTrue);
+    },
+  );
+
   test('YouTube feed source image uses channel avatar', () async {
     final resolver = PodcastResolver(_FakeYouTubeFeedDownloader());
     final feed = await resolver.fetchFeed(
@@ -645,7 +675,9 @@ void main() {
             );
             request.response.write('''
 #EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=128000
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Dubbed",DEFAULT=NO,URI="dub.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English Original",DEFAULT=YES,URI="media.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=128000,AUDIO="audio"
 media.m3u8
 ''');
           case '/media.m3u8':

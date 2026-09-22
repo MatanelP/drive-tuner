@@ -253,25 +253,21 @@ List<YouTubeAudioStream> pickAudioStreams(
       int.tryParse((details['lengthSeconds'] as String?) ?? '') ?? 0;
   final streams = <YouTubeAudioStream>[];
   final hlsManifestUrl = streaming['hlsManifestUrl'] as String?;
-  if (hlsManifestUrl != null && hlsManifestUrl.isNotEmpty) {
-    streams.add(
-      YouTubeAudioStream(
-        url: hlsManifestUrl,
-        title: (details['title'] as String?) ?? 'YouTube audio',
-        author: (details['author'] as String?) ?? 'YouTube',
-        durationMs: seconds * 1000,
-        // downloadHls concatenates YouTube's audio segments.  The current
-        // HLS audio playlists contain ADTS AAC, not an MPEG-TS container.
-        // Keeping the real extension lets Android select the correct parser.
-        extension: '.aac',
-        userAgent: userAgent,
-        referer: referer,
-        clientName: '$clientName HLS',
-        isHls: true,
-      ),
-    );
+  if (!includeDirectFormats) {
+    if (hlsManifestUrl != null && hlsManifestUrl.isNotEmpty) {
+      streams.add(
+        _hlsStream(
+          hlsManifestUrl,
+          details,
+          seconds,
+          userAgent,
+          referer,
+          clientName,
+        ),
+      );
+    }
+    return streams;
   }
-  if (!includeDirectFormats) return streams;
 
   final formats = ((streaming['adaptiveFormats'] as List?) ?? const [])
       .cast<Map>()
@@ -282,14 +278,16 @@ List<YouTubeAudioStream> pickAudioStreams(
             (f['url'] as String? ?? '').isNotEmpty,
       )
       .toList();
-  formats.sort((a, b) {
+  final originalFormats = formats.where(_isOriginalAudioFormat).toList();
+  final selectedFormats = originalFormats.isEmpty ? formats : originalFormats;
+  selectedFormats.sort((a, b) {
     final aIsMp4 = ((a['mimeType'] as String?) ?? '').startsWith('audio/mp4');
     final bIsMp4 = ((b['mimeType'] as String?) ?? '').startsWith('audio/mp4');
     if (aIsMp4 != bIsMp4) return bIsMp4 ? 1 : -1;
     return ((b['bitrate'] as num?) ?? 0).compareTo((a['bitrate'] as num?) ?? 0);
   });
   streams.addAll(
-    formats.map((format) {
+    selectedFormats.map((format) {
       final mime = format['mimeType'] as String;
       return YouTubeAudioStream(
         url: format['url'] as String,
@@ -306,11 +304,66 @@ List<YouTubeAudioStream> pickAudioStreams(
       );
     }),
   );
+  // Keep HLS as a fallback. Direct original audio is preferable because HLS
+  // manifests can contain multiple dubbed renditions and older code selected
+  // the first rendition blindly.
+  if (hlsManifestUrl != null && hlsManifestUrl.isNotEmpty) {
+    streams.add(
+      _hlsStream(
+        hlsManifestUrl,
+        details,
+        seconds,
+        userAgent,
+        referer,
+        clientName,
+      ),
+    );
+  }
   streams.sort((a, b) {
     if (a.isHls != b.isHls) return a.isHls ? 1 : -1;
     return 0;
   });
   return streams;
+}
+
+YouTubeAudioStream _hlsStream(
+  String url,
+  Map<String, dynamic> details,
+  int seconds,
+  String? userAgent,
+  String? referer,
+  String clientName,
+) => YouTubeAudioStream(
+  url: url,
+  title: (details['title'] as String?) ?? 'YouTube audio',
+  author: (details['author'] as String?) ?? 'YouTube',
+  durationMs: seconds * 1000,
+  // downloadHls concatenates YouTube's audio segments. The current HLS audio
+  // playlists contain ADTS AAC, not an MPEG-TS container.
+  extension: '.aac',
+  userAgent: userAgent,
+  referer: referer,
+  clientName: '$clientName HLS',
+  isHls: true,
+);
+
+bool _isOriginalAudioFormat(Map<String, dynamic> format) {
+  final track = (format['audioTrack'] as Map?)?.cast<String, dynamic>();
+  final type =
+      ((format['audioTrackType'] ?? track?['audioTrackType']) as String?)
+          ?.toUpperCase();
+  if (type == 'ORIGINAL') return true;
+  if (type == 'DUBBED' || type == 'ALTERNATE') return false;
+  if (format['audioIsDefault'] == true || track?['audioIsDefault'] == true) {
+    return true;
+  }
+  final label = [
+    format['displayName'],
+    format['audioTrackName'],
+    track?['displayName'],
+    track?['name'],
+  ].whereType<String>().join(' ').toLowerCase();
+  return label.contains('original') && !label.contains('dubbed');
 }
 
 /// Picks the best audio stream out of an InnerTube player response.
@@ -548,11 +601,11 @@ class YouTubeResolver {
       }
     }
     if (streams.isNotEmpty) {
-      // Prefer HLS because current direct Googlevideo URLs are often rejected
-      // with 403 unless a proof token is attached. Direct streams remain
-      // candidates if HLS fails.
+      // Prefer direct streams after filtering to the original audio track.
+      // HLS manifests can contain dubbed renditions; they remain a fallback
+      // when the direct original URL is rejected.
       streams.sort((a, b) {
-        if (a.isHls != b.isHls) return a.isHls ? -1 : 1;
+        if (a.isHls != b.isHls) return a.isHls ? 1 : -1;
         return 0;
       });
       _logYouTube(

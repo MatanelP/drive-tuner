@@ -357,7 +357,7 @@ class Downloader {
         .map((line) => line.trim())
         .where((line) => line.isNotEmpty)
         .toList();
-    final audioMedia = <String>[];
+    final audioMedia = <({String uri, int score})>[];
     final variants = <({int bandwidth, String uri})>[];
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
@@ -365,7 +365,16 @@ class Downloader {
           line.contains('TYPE=AUDIO') &&
           line.contains('URI=')) {
         final uri = _hlsAttr(line, 'URI');
-        if (uri != null) audioMedia.add(uri);
+        if (uri != null) {
+          final lower = line.toLowerCase();
+          var score = 0;
+          if (_hlsAttr(line, 'DEFAULT')?.toUpperCase() == 'YES') score += 100;
+          if (lower.contains('original')) score += 80;
+          if (lower.contains('dubbed') || lower.contains('alternate')) {
+            score -= 200;
+          }
+          audioMedia.add((uri: uri, score: score));
+        }
       }
       if (line.startsWith('#EXT-X-STREAM-INF:')) {
         var j = i + 1;
@@ -380,7 +389,10 @@ class Downloader {
         }
       }
     }
-    if (audioMedia.isNotEmpty) return baseUrl.resolve(audioMedia.first);
+    if (audioMedia.isNotEmpty) {
+      audioMedia.sort((a, b) => b.score.compareTo(a.score));
+      return baseUrl.resolve(audioMedia.first.uri);
+    }
     if (variants.isEmpty) return null;
     variants.sort((a, b) => a.bandwidth.compareTo(b.bandwidth));
     return baseUrl.resolve(variants.first.uri);
