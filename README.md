@@ -16,6 +16,7 @@ Built with **Flutter** (Dart UI + edit logic) and a Kotlin/Java Android host for
 
 ### Library ("Forge")
 - Import audio from direct URLs, RSS feeds, Spotify podcast links, or local files.
+- Paste or share a Spotify playlist or song link to download every song one by one (songs are matched to YouTube audio by artist, title, and length; Spotify itself is only read for the track list).
 - Inline preview player (play / pause / seek) for every track.
 - **Full non-destructive audio editor** with a real decoded waveform, overview/detail timeline, zoom, pan, playhead, range handles, precise time entry, markers, and selection looping.
 - Cut, copy, paste, crop, delete, duplicate, split, join, move, and generated-silence insertion, with bounded undo/redo history.

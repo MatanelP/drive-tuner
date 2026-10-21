@@ -57,6 +57,23 @@ class YouTubeChannelMetadata {
   final Map<String, int> durationMsByVideoId;
 }
 
+/// One video card from a YouTube search results page.
+class YouTubeVideoResult {
+  const YouTubeVideoResult({
+    required this.videoId,
+    required this.title,
+    this.channel = '',
+    this.durationMs,
+  });
+
+  final String videoId;
+  final String title;
+  final String channel;
+
+  /// Null for live streams and cards without a length badge.
+  final int? durationMs;
+}
+
 /// Extracts a video id from watch/short/embed URLs, or null.
 String? youTubeVideoId(Uri uri) {
   final host = uri.host.replaceFirst('www.', '');

@@ -574,6 +574,18 @@ class _AddShowSheetState extends State<_AddShowSheet> {
             } else {
               showSnack(context, 'Added "${feed.title}" to your sources');
             }
+          case ResolvedPlaylist():
+            final messenger = ScaffoldMessenger.of(context);
+            final theme = Theme.of(context);
+            Navigator.pop(context);
+            void report(String message, {required bool isError}) =>
+                showSnackOn(messenger, theme, message, isError: isError);
+            report(
+              'Downloading ${resolved.items.length} items from '
+              '"${resolved.name}" to Media one by one',
+              isError: false,
+            );
+            services.downloadPlaylist(resolved, report: report);
           case ResolvedAudio():
             setState(() {
               _busy = false;
@@ -633,7 +645,9 @@ class _AddShowSheetState extends State<_AddShowSheet> {
         return services.podcasts.resolver.resolve(input);
       case _SourceSearchType.spotify:
         if (uri == null || !uri.host.contains('spotify.com')) {
-          throw DownloadFailure('Paste a Spotify show or episode link');
+          throw DownloadFailure(
+            'Paste a Spotify show, episode, playlist, or song link',
+          );
         }
         return services.podcasts.resolver.resolve(input);
     }

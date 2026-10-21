@@ -6,6 +6,9 @@
 ///  * Spotify show/episode links — resolved generically: the public oEmbed
 ///    endpoint yields the title, then the iTunes Search API locates the
 ///    show's RSS feed, and episodes are matched by title/date.
+///  * Spotify playlist/song links — the item list comes from Spotify's embed
+///    page; each song is downloaded from its best YouTube match (see
+///    `spotify.dart`).
 ///  * Free-text search (podcast name) via iTunes Search.
 library;
 
@@ -14,6 +17,7 @@ import 'dart:convert';
 import 'downloader.dart';
 import 'eco99.dart';
 import 'rss.dart';
+import 'spotify.dart';
 import 'youtube.dart';
 
 sealed class ResolvedInput {
@@ -40,6 +44,35 @@ class ResolvedShow extends ResolvedInput {
   /// Set when the input pointed at a specific episode.
   final FeedEpisode? matchedEpisode;
   final String sourceLabel;
+}
+
+/// A Spotify playlist (or single song) whose items download one by one.
+class ResolvedPlaylist extends ResolvedInput {
+  const ResolvedPlaylist({required this.name, required this.items});
+
+  final String name;
+  final List<SpotifyItem> items;
+}
+
+/// Download arguments for one playlist item.
+class PlaylistItemSource {
+  const PlaylistItemSource({
+    required this.url,
+    required this.title,
+    this.artist = '',
+    this.album = '',
+    this.artworkUrl = '',
+    this.durationMs,
+    this.publishedAt,
+  });
+
+  final String url;
+  final String title;
+  final String artist;
+  final String album;
+  final String artworkUrl;
+  final int? durationMs;
+  final DateTime? publishedAt;
 }
 
 class ShowSearchResult {
@@ -106,6 +139,79 @@ class PodcastResolver {
     });
     final body = await _http.fetchText(uri, maxBytes: 4 * 1024 * 1024);
     return parseYouTubeChannelSearchResults(body);
+  }
+
+  /// Video search with a desktop browser user agent: the app's default
+  /// Android agent gets the mobile page, whose markup the parser can't read.
+  Future<List<YouTubeVideoResult>> searchYouTubeVideos(String query) async {
+    final uri = Uri.https('www.youtube.com', '/results', {
+      'search_query': query,
+    });
+    final body = await _http.fetchTextWithHeaders(
+      uri,
+      maxBytes: 4 * 1024 * 1024,
+      headers: const {
+        'user-agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) '
+            'Chrome/124.0.0.0 Safari/537.36',
+        'accept-language': 'en-US,en;q=0.9',
+      },
+    );
+    return parseYouTubeVideoSearchResults(body);
+  }
+
+  /// Finds where to download one Spotify playlist item from. Throws
+  /// [DownloadFailure] when no source is found.
+  Future<PlaylistItemSource> resolveSpotifyItem(SpotifyItem item) async {
+    if (item.kind == SpotifyItemKind.episode) {
+      return _resolveSpotifyPlaylistEpisode(item);
+    }
+    final results = await searchYouTubeVideos(spotifySongQuery(item));
+    final match = pickYouTubeMatch(item, results);
+    if (match == null) {
+      throw DownloadFailure('No YouTube match for "${item.title}"');
+    }
+    return PlaylistItemSource(
+      url: 'yt:${match.videoId}',
+      title: item.title,
+      artist: item.artists,
+      durationMs: item.durationMs,
+    );
+  }
+
+  Future<PlaylistItemSource> _resolveSpotifyPlaylistEpisode(
+    SpotifyItem item,
+  ) async {
+    for (final term in {item.artists, item.title}.where((t) => t.isNotEmpty)) {
+      List<ShowSearchResult> shows;
+      try {
+        shows = await searchShows(term);
+      } catch (_) {
+        continue;
+      }
+      for (final show in shows.take(3)) {
+        try {
+          final feed = await fetchFeed(show.feedUrl);
+          final episode = matchEpisode(feed, item.title);
+          if (episode == null) continue;
+          return PlaylistItemSource(
+            url: episode.audioUrl,
+            title: episode.title,
+            artist: feed.author,
+            album: feed.title,
+            artworkUrl: episode.imageUrl.isNotEmpty
+                ? episode.imageUrl
+                : feed.imageUrl,
+            durationMs: episode.durationMs,
+            publishedAt: episode.publishedAt,
+          );
+        } catch (_) {
+          continue;
+        }
+      }
+    }
+    throw DownloadFailure('No open RSS feed found for "${item.title}"');
   }
 
   Future<Feed> fetchFeed(String feedUrl) async {
@@ -291,12 +397,22 @@ class PodcastResolver {
     );
   }
 
-  Future<ResolvedShow> _resolveSpotify(Uri uri) async {
+  Future<ResolvedInput> _resolveSpotify(Uri uri) async {
+    if (spotifyCollectionRef(uri) case final ref?) {
+      String html;
+      try {
+        html = await _http.fetchText(spotifyEmbedUrl(ref));
+      } catch (_) {
+        throw DownloadFailure('Could not reach Spotify for that link');
+      }
+      final collection = parseSpotifyEmbed(html);
+      return ResolvedPlaylist(name: collection.name, items: collection.items);
+    }
     final isEpisode = uri.path.contains('/episode/');
     final isShow = uri.path.contains('/show/');
     if (!isEpisode && !isShow) {
       throw DownloadFailure(
-        'Only Spotify podcast show/episode links are supported',
+        'Only Spotify podcast, playlist, and song links are supported',
       );
     }
 
@@ -401,6 +517,49 @@ List<ShowSearchResult> parseYouTubeChannelSearchResults(String html) {
   }
   return results.take(12).toList();
 }
+
+List<YouTubeVideoResult> parseYouTubeVideoSearchResults(String html) {
+  final results = <YouTubeVideoResult>[];
+  final seen = <String>{};
+  for (final block in _youtubeRendererBlocks(html, 'videoRenderer')) {
+    final videoId = RegExp(
+      r'^\{\s*"videoId"\s*:\s*"([0-9A-Za-z_-]{11})"',
+    ).firstMatch(block)?.group(1);
+    if (videoId == null || !seen.add(videoId)) continue;
+    final title = RegExp(
+      r'"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    ).firstMatch(block)?.group(1);
+    if (title == null) continue;
+    final channel = RegExp(
+      r'"ownerText"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    ).firstMatch(block)?.group(1);
+    final length = RegExp(
+      r'"lengthText"[\s\S]*?"simpleText"\s*:\s*"(\d+(?::\d{2})+)"',
+    ).firstMatch(block)?.group(1);
+    results.add(
+      YouTubeVideoResult(
+        videoId: videoId,
+        title: _decodeJsonString(title),
+        channel: channel == null ? '' : _decodeJsonString(channel),
+        durationMs: length == null ? null : _clockToMs(length),
+      ),
+    );
+  }
+  return results;
+}
+
+String _decodeJsonString(String raw) {
+  try {
+    return jsonDecode('"$raw"') as String;
+  } catch (_) {
+    return raw;
+  }
+}
+
+/// "3:45" / "1:02:03" → milliseconds.
+int _clockToMs(String clock) =>
+    clock.split(':').fold(0, (total, part) => total * 60 + int.parse(part)) *
+    1000;
 
 Iterable<String> _youtubeRendererBlocks(
   String html,

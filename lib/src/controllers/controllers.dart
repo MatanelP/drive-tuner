@@ -60,6 +60,7 @@ class ActivityController extends ChangeNotifier {
 
   final SystemGateway _system;
   final List<AppTask> tasks = [];
+  final Set<String> _pinned = {};
 
   bool get hasRunning => tasks.any((t) => t.state == AppTaskState.running);
 
@@ -76,10 +77,21 @@ class ActivityController extends ChangeNotifier {
       detail: detail,
       onCancel: onCancel,
     );
-    tasks.insert(0, task);
+    // New tasks go first, but below running pinned tasks.
+    final index = tasks.indexWhere(
+      (t) => !_pinned.contains(t.id) || t.state != AppTaskState.running,
+    );
+    tasks.insert(index < 0 ? tasks.length : index, task);
     _syncBusy();
     notifyListeners();
     return task;
+  }
+
+  /// Keeps a running [task] above tasks started after it, so a parent row
+  /// (a playlist) stays put while its children (songs) come and go.
+  void pin(AppTask task) {
+    _pinned.add(task.id);
+    notifyListeners();
   }
 
   void update(AppTask task, {double? progress, String? detail}) {
@@ -93,6 +105,7 @@ class ActivityController extends ChangeNotifier {
     AppTaskState state = AppTaskState.done,
     String? error,
   }) {
+    _pinned.remove(task.id);
     task.state = state;
     task.error = error;
     task.progress = state == AppTaskState.done ? 1 : task.progress;
@@ -533,9 +546,11 @@ class LibraryController extends ChangeNotifier {
     DateTime? originPublishedAt,
     String? originLabel,
     void Function(String message, {required bool isError})? onDone,
+    DownloadHandle? handle,
+    bool notify = true,
   }) async {
     unawaited(system.requestNotificationPermission().catchError((_) {}));
-    final handle = DownloadHandle();
+    handle ??= DownloadHandle();
     final label = title.isEmpty ? 'Downloading audio' : title;
     final task = activity.start(
       AppTaskKind.download,
@@ -762,18 +777,22 @@ class LibraryController extends ChangeNotifier {
         ),
       );
       activity.finish(task);
-      unawaited(system.notify('Download complete', label).catchError((_) {}));
+      if (notify) {
+        unawaited(system.notify('Download complete', label).catchError((_) {}));
+      }
       onDone?.call('Added to library: $label', isError: false);
     } on DownloadCancelled {
       activity.finish(task, state: AppTaskState.cancelled);
       onDone?.call('Download cancelled', isError: false);
     } catch (e) {
       activity.finish(task, state: AppTaskState.failed, error: e.toString());
-      unawaited(
-        system
-            .notify('Download failed', label, success: false)
-            .catchError((_) {}),
-      );
+      if (notify) {
+        unawaited(
+          system
+              .notify('Download failed', label, success: false)
+              .catchError((_) {}),
+        );
+      }
       onDone?.call('Download failed: $e', isError: true);
     }
   }
@@ -2741,7 +2760,116 @@ class AppServices {
             isError: false,
           );
         }
+      case ResolvedPlaylist():
+        report(
+          resolved.items.length == 1
+              ? 'Downloading "${resolved.items.single.title}"…'
+              : 'Downloading ${resolved.items.length} items from '
+                    '"${resolved.name}" one by one…',
+          isError: false,
+        );
+        unawaited(downloadPlaylist(resolved, report: report));
     }
+  }
+
+  /// Downloads a Spotify playlist's items one after another. Each item gets
+  /// its own Activity row; a failed item doesn't stop the rest. Cancelling the
+  /// playlist row also cancels the item in flight.
+  Future<void> downloadPlaylist(
+    ResolvedPlaylist playlist, {
+    required void Function(String message, {required bool isError}) report,
+  }) async {
+    final total = playlist.items.length;
+    var cancelled = false;
+    DownloadHandle? current;
+    late final AppTask task;
+    task = activity.start(
+      AppTaskKind.download,
+      total == 1 ? playlist.items.single.title : 'Playlist: ${playlist.name}',
+      detail: total == 1 ? 'Finding audio…' : '0 of $total',
+      onCancel: () {
+        cancelled = true;
+        current?.cancel();
+        // The item in flight may still be resolving its stream.
+        activity.update(task, detail: 'Stopping…');
+      },
+    );
+    activity.pin(task);
+    var downloaded = 0;
+    final failed = <String>[];
+    for (var i = 0; i < total && !cancelled; i++) {
+      final item = playlist.items[i];
+      activity.update(
+        task,
+        progress: i / total,
+        detail: total == 1
+            ? 'Finding audio…'
+            : '${i + 1} of $total · ${item.title}',
+      );
+      try {
+        final source = await podcasts.resolver.resolveSpotifyItem(item);
+        if (cancelled) break;
+        final handle = current = DownloadHandle();
+        var ok = false;
+        await library.downloadAudio(
+          source.url,
+          title: source.title,
+          artist: source.artist,
+          album: source.album,
+          artworkUrl: source.artworkUrl,
+          durationMs: source.durationMs,
+          originPublishedAt: source.publishedAt,
+          originLabel: 'Spotify',
+          handle: handle,
+          notify: false,
+          onDone: (message, {required bool isError}) => ok = !isError,
+        );
+        current = null;
+        if (ok && !handle.isCancelled) {
+          downloaded++;
+        } else if (!handle.isCancelled) {
+          failed.add(item.title);
+        }
+      } catch (_) {
+        failed.add(item.title);
+      }
+    }
+    final String summary;
+    if (cancelled) {
+      activity.finish(task, state: AppTaskState.cancelled);
+      summary = 'Stopped "${playlist.name}" after $downloaded of $total';
+    } else if (downloaded == 0 && failed.isNotEmpty) {
+      activity.finish(
+        task,
+        state: AppTaskState.failed,
+        error: total == 1 ? 'No audio found' : 'Nothing downloaded',
+      );
+      summary = total == 1
+          ? 'Could not download "${failed.single}"'
+          : 'Could not download any of "${playlist.name}"';
+    } else {
+      activity.finish(task);
+      summary = failed.isEmpty
+          ? (total == 1
+                ? 'Added to library: ${playlist.items.single.title}'
+                : 'Downloaded all $total from "${playlist.name}"')
+          : 'Downloaded $downloaded of $total from "${playlist.name}". '
+                'Failed: ${failed.take(3).join(', ')}'
+                '${failed.length > 3 ? ' +${failed.length - 3} more' : ''}';
+    }
+    final isError = !cancelled && failed.isNotEmpty;
+    report(summary, isError: isError);
+    unawaited(
+      library.system
+          .notify(
+            total == 1
+                ? (isError ? 'Download failed' : 'Download complete')
+                : (cancelled ? 'Playlist stopped' : 'Playlist finished'),
+            summary,
+            success: !isError,
+          )
+          .catchError((_) {}),
+    );
   }
 
   static Future<AppServices> production() async {
